@@ -855,12 +855,50 @@ class Spider(Spider):
 
 
 # ---- TVBox 本地线路过滤（自动生成，勿改） ----
-_TVBOX_DROP_LINES = ["B线", "C线", "D线", "E线", "G线"]
-_TVBOX_LINE_ORDER = ["A线", "G线", "D线", "E线", "B线", "C线"]
+_TVBOX_DROP_LINES = ["A线", "B线", "C线", "D线", "E线", "F线", "G线", "http下载"]
+_TVBOX_LINE_ORDER = ["F线", "G线", "B线", "A线", "C线", "E线", "D线", "http下载"]
 _TVBOX_DROP_SUB = []
 _TVBOX_ORDER_SUB = []
 _TVBOX_SINK_SUB = []
 _TVBOX_LINE_CAP = 4
+_TVBOX_ZY_CDN = ["ffzy", "feifei", "yzzy", "cdnlz", "lzzy", "lzcdn", "lz-cdn", "bfzy", "rrcdnbf", "fengbao", "ffvip", "7bbffvip", "modujx", "modudm", "mujizybf", "jisuzy", "jisuzyv", "zuidazy", "wsyzym3u8", "xluuss", "bfvvs", "dytt", "phimgood", "ryiplay", "ryplay", "ruyijx", "gsuus", "guangsuzy", "maowushi", "ukuzi", "niuniuzy", "rstu6", "mzm3u8", "ppqrrs", "qqqrst", "hhuus", "bdzybf", "bfikuncdn", "wlcdn88", "dious", "ly166", "xgplay13", "taopianplay", "kuktxu", "2767.org", "892539"]
+_TVBOX_ZY_API = "/api\\.php/(provide|providedown)|/inc/api_mac|provide/vod|providedown/vod"
+_TVBOX_ZY_KW = ["量子", "非凡", "暴风", "魔都", "极速", "最大", "蜗牛", "影库", "红牛", "新浪", "光速", "如意", "卧龙", "无界", "人尽", "牛牛", "猫屋", "电影天堂", "天堂", "4K资源", "索尼", "无尽", "魔爪", "猫眼", "快车", "百度", "ikun", "速播", "站外", "西瓜", "淘宝片", "天空", "卧龙", "拍律", "xiguam3u8", "ikm3u8", "tpm3u8", "rym3u8", "taopian"]
+_TVBOX_ZY_NEG = ["官方", "自营", "自有", "正版"]
+_TVBOX_PN_FLAGS = ["腾讯", "腾讯视频", "qq", "爱奇艺", "爱奇艺视频", "iqiyi", "qiyi", "优酷", "优酷视频", "youku", "芒果TV", "芒果", "mgtv", "哔哩哔哩", "B站", "bilibili", "搜狐视频", "乐视视频", "PPTV", "咪咕视频", "央视频", "华数"]
+_TVBOX_PN_HOSTS = ["v.qq.com", "film.qq.com", "iqiyi.com", "qiyipic.com", "youku.com", "mgtv.com", "bilibili.com", "b23.tv", "sohu.com", "le.com", "pptv.com", "miguvideo.com", "cntv.cn", "wasu.com"]
+import re
+
+def _tvbox_host_of(url):
+    m = re.match(r'https?://([^/?]+)', str(url or ''))
+    return m.group(1).split(':')[0].lower() if m else ''
+
+def _tvbox_is_structural(url, flag=''):
+    # 资源站线路（CDN/采集API/线路名关键词）与需解析平台线路（平台播放页）
+    # 运行时判定：采样之外的线路靠签名兑底；否定词只压线路名正向信号。
+    u = str(url or '')
+    f = str(flag or '')
+    if _TVBOX_ZY_API and re.search(_TVBOX_ZY_API, u):
+        return True
+    host = _tvbox_host_of(u)
+    if host:
+        for kw in _TVBOX_ZY_CDN:
+            if kw in host:
+                return True
+        for h in _TVBOX_PN_HOSTS:
+            if host == h or host.endswith('.' + h):
+                return True
+    for neg in _TVBOX_ZY_NEG:
+        if neg and neg in f:
+            return False
+    for kw in _TVBOX_ZY_KW:
+        if kw and kw in f:
+            return True
+    fl = f.lower()
+    for name in _TVBOX_PN_FLAGS:
+        if name.lower() in fl:
+            return True
+    return False
 
 def _tvbox_filter_lines(result, drop):
     if not isinstance(result, dict):
@@ -884,7 +922,7 @@ def _tvbox_filter_item(item, drop):
     parts_url = urls.split('$$$')
     if len(parts_from) != len(parts_url):
         return
-    keep = [(f, u) for f, u in zip(parts_from, parts_url) if f not in drop and not any(s in f for s in _TVBOX_DROP_SUB)]
+    keep = [(f, u) for f, u in zip(parts_from, parts_url) if f not in drop and not any(s in f for s in _TVBOX_DROP_SUB) and not _tvbox_is_structural(u, f)]
     if not keep or len(keep) == len(parts_from):
         return
     item['vod_play_from'] = '$$$'.join(f for f, _ in keep)

@@ -520,6 +520,44 @@ _TVBOX_DROP_SUB = []
 _TVBOX_ORDER_SUB = ["高清720P"]
 _TVBOX_SINK_SUB = []
 _TVBOX_LINE_CAP = 0
+_TVBOX_ZY_CDN = []
+_TVBOX_ZY_API = ""
+_TVBOX_ZY_KW = []
+_TVBOX_ZY_NEG = []
+_TVBOX_PN_FLAGS = []
+_TVBOX_PN_HOSTS = []
+import re
+
+def _tvbox_host_of(url):
+    m = re.match(r'https?://([^/?]+)', str(url or ''))
+    return m.group(1).split(':')[0].lower() if m else ''
+
+def _tvbox_is_structural(url, flag=''):
+    # 资源站线路（CDN/采集API/线路名关键词）与需解析平台线路（平台播放页）
+    # 运行时判定：采样之外的线路靠签名兑底；否定词只压线路名正向信号。
+    u = str(url or '')
+    f = str(flag or '')
+    if _TVBOX_ZY_API and re.search(_TVBOX_ZY_API, u):
+        return True
+    host = _tvbox_host_of(u)
+    if host:
+        for kw in _TVBOX_ZY_CDN:
+            if kw in host:
+                return True
+        for h in _TVBOX_PN_HOSTS:
+            if host == h or host.endswith('.' + h):
+                return True
+    for neg in _TVBOX_ZY_NEG:
+        if neg and neg in f:
+            return False
+    for kw in _TVBOX_ZY_KW:
+        if kw and kw in f:
+            return True
+    fl = f.lower()
+    for name in _TVBOX_PN_FLAGS:
+        if name.lower() in fl:
+            return True
+    return False
 
 def _tvbox_filter_lines(result, drop):
     if not isinstance(result, dict):
@@ -543,7 +581,7 @@ def _tvbox_filter_item(item, drop):
     parts_url = urls.split('$$$')
     if len(parts_from) != len(parts_url):
         return
-    keep = [(f, u) for f, u in zip(parts_from, parts_url) if f not in drop and not any(s in f for s in _TVBOX_DROP_SUB)]
+    keep = [(f, u) for f, u in zip(parts_from, parts_url) if f not in drop and not any(s in f for s in _TVBOX_DROP_SUB) and not _tvbox_is_structural(u, f)]
     if not keep or len(keep) == len(parts_from):
         return
     item['vod_play_from'] = '$$$'.join(f for f, _ in keep)
