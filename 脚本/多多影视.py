@@ -598,7 +598,7 @@ if __name__ == '__main__':
 
 # ---- TVBox 本地线路过滤（自动生成，勿改） ----
 _TVBOX_DROP_LINES = ["NB蓝光", "站外-如意", "站外-极速", "青山蓝光"]
-_TVBOX_LINE_ORDER = ["ZJ4K", "青山蓝光", "站外-极速", "BB蓝光", "CO蓝光", "站外-如意", "NB蓝光"]
+_TVBOX_LINE_ORDER = ["CO蓝光", "ZJ4K", "青山蓝光", "站外-极速", "BB蓝光", "站外-如意", "NB蓝光"]
 _TVBOX_DROP_SUB = []
 _TVBOX_ORDER_SUB = []
 _TVBOX_SINK_SUB = []
