@@ -522,42 +522,71 @@ _TVBOX_SINK_SUB = []
 _TVBOX_LINE_CAP = 0
 _TVBOX_ZY_CDN = []
 _TVBOX_ZY_API = ""
+_TVBOX_ZY_CODES = []
 _TVBOX_ZY_KW = []
 _TVBOX_ZY_NEG = []
 _TVBOX_PN_FLAGS = []
 _TVBOX_PN_HOSTS = []
 import re
 
-def _tvbox_host_of(url):
-    m = re.match(r'https?://([^/?]+)', str(url or ''))
-    return m.group(1).split(':')[0].lower() if m else ''
+
+def _tvbox_hosts(url):
+    import re
+    import urllib.parse
+    hosts = set()
+    for segment in re.split(r'[#$]', str(url or '')):
+        segment = segment.strip()
+        if not segment.startswith(('http://', 'https://')):
+            continue
+        try:
+            parsed = urllib.parse.urlparse(segment)
+            host = (parsed.hostname or '').lower()
+            if host:
+                hosts.add(host)
+            if host in ('127.0.0.1', 'localhost', '::1'):
+                real = (urllib.parse.parse_qs(parsed.query).get('url') or [''])[0]
+                if real.startswith('//'):
+                    real = 'https:' + real
+                inner = urllib.parse.urlparse(real).hostname
+                if inner:
+                    hosts.add(inner.lower())
+            for inner_url in re.findall(r'/(https?://[^/?#]+)', parsed.path):
+                inner = urllib.parse.urlparse(inner_url).hostname
+                if inner:
+                    hosts.add(inner.lower())
+        except ValueError:
+            continue
+    return hosts
 
 def _tvbox_is_structural(url, flag=''):
-    # 资源站线路（CDN/采集API/线路名关键词）与需解析平台线路（平台播放页）
-    # 运行时判定：采样之外的线路靠签名兑底；否定词只压线路名正向信号。
-    u = str(url or '')
-    f = str(flag or '')
-    if _TVBOX_ZY_API and re.search(_TVBOX_ZY_API, u):
+    import re
+    value = str(url or '')
+    flag = str(flag or '').strip()
+    if _TVBOX_ZY_API and re.search(_TVBOX_ZY_API, value, re.I):
         return True
-    host = _tvbox_host_of(u)
-    if host:
-        for kw in _TVBOX_ZY_CDN:
-            if kw in host:
+    hosts = _tvbox_hosts(value)
+    for host in hosts:
+        for keyword in _TVBOX_ZY_CDN:
+            if re.search(r'(^|[.\-_])' + re.escape(keyword), host, re.I):
                 return True
-        for h in _TVBOX_PN_HOSTS:
-            if host == h or host.endswith('.' + h):
+        if _TVBOX_ZY_CDN and re.search(r'(^|[.\-_])lzv\d+', host, re.I):
+            return True
+        for platform in _TVBOX_PN_HOSTS:
+            if host == platform or host.endswith('.' + platform):
                 return True
-    for neg in _TVBOX_ZY_NEG:
-        if neg and neg in f:
-            return False
-    for kw in _TVBOX_ZY_KW:
-        if kw and kw in f:
-            return True
-    fl = f.lower()
-    for name in _TVBOX_PN_FLAGS:
-        if name.lower() in fl:
-            return True
-    return False
+    # 平台名不能被资源站的“官方”等否定词豁免。
+    if any(name.lower() in flag.lower() for name in _TVBOX_PN_FLAGS):
+        return True
+    # 有真实 CDN 但未命中 URL 证据时，避免仅凭资源站名字误伤自有 CDN。
+    if hosts or any(word in flag for word in _TVBOX_ZY_NEG):
+        return False
+    if flag.upper() in _TVBOX_ZY_CODES:
+        return True
+    if any(word in flag for word in _TVBOX_ZY_KW):
+        return True
+    return bool(_TVBOX_ZY_CODES and re.search(
+        r'(?i)\b(LZ|FF|BF|HF|HN|YZ|DY|MY|JS|IK|WL|TK|IQY|XL|WJ|BD|DB|SB|SN|MZ|PL)(?:线路|线)',
+        flag))
 
 def _tvbox_filter_lines(result, drop):
     if not isinstance(result, dict):
@@ -571,24 +600,24 @@ def _tvbox_filter_lines(result, drop):
     return result
 
 def _tvbox_filter_item(item, drop):
+    if not isinstance(item, dict):
+        return
     froms = item.get('vod_play_from') or ''
     urls = item.get('vod_play_url') or ''
     if not isinstance(froms, str) or not isinstance(urls, str):
-        return
-    if '$$$' not in froms:
         return
     parts_from = [f.strip() for f in froms.split('$$$')]
     parts_url = urls.split('$$$')
     if len(parts_from) != len(parts_url):
         return
     keep = [(f, u) for f, u in zip(parts_from, parts_url) if f not in drop and not any(s in f for s in _TVBOX_DROP_SUB) and not _tvbox_is_structural(u, f)]
-    if not keep or len(keep) == len(parts_from):
+    if len(keep) == len(parts_from):
         return
     item['vod_play_from'] = '$$$'.join(f for f, _ in keep)
     item['vod_play_url'] = '$$$'.join(u for _, u in keep)
 
 def _tvbox_sort_lines(result, order):
-    if not order and not _TVBOX_ORDER_SUB:
+    if not order and not _TVBOX_ORDER_SUB and not _TVBOX_SINK_SUB and _TVBOX_LINE_CAP <= 0:
         return result
     if not isinstance(result, dict):
         return result

@@ -8,40 +8,10 @@
             "api": "./脚本/豆瓣.py"
         },
         {
-            "key": "wzxxcz_74736a7fce26",
-            "name": "MiaoKan4K",
+            "key": "wzxxcz_1701585ea278",
+            "name": "河豚",
             "type": 3,
-            "api": "./脚本/MiaoKan4K.py"
-        },
-        {
-            "key": "wzxxcz_d68ac251a6fc",
-            "name": "影视大全",
-            "type": 3,
-            "api": "./脚本/影视大全.py"
-        },
-        {
-            "key": "wzxxcz_a7e07c2876fc",
-            "name": "开端影视",
-            "type": 3,
-            "api": "./脚本/开端影视.py"
-        },
-        {
-            "key": "wzxxcz_2b79c02cc400",
-            "name": "咸鱼影视",
-            "type": 3,
-            "api": "./脚本/咸鱼影视.py"
-        },
-        {
-            "key": "wzxxcz_2e6b461af534",
-            "name": "影探聚合",
-            "type": 3,
-            "api": "./脚本/影探聚合.py"
-        },
-        {
-            "key": "wzxxcz_5ecc8d816dff",
-            "name": "橘汁",
-            "type": 3,
-            "api": "./脚本/橘汁.py"
+            "api": "./脚本/河豚.py"
         },
         {
             "key": "wzxxcz_d57830bd980b",
@@ -50,10 +20,46 @@
             "api": "./脚本/河豚1.py"
         },
         {
-            "key": "wzxxcz_ec059e0ee176",
-            "name": "FoFo影院",
+            "key": "wzxxcz_c9ca16acb7cf",
+            "name": "橙果",
             "type": 3,
-            "api": "./脚本/FoFo影院.py"
+            "api": "./脚本/橙果.py"
+        },
+        {
+            "key": "wzxxcz_74736a7fce26",
+            "name": "MiaoKan4K",
+            "type": 3,
+            "api": "./脚本/MiaoKan4K.py"
+        },
+        {
+            "key": "wzxxcz_2e6b461af534",
+            "name": "影探聚合",
+            "type": 3,
+            "api": "./脚本/影探聚合.py"
+        },
+        {
+            "key": "wzxxcz_9a06c1126986",
+            "name": "麒麟影视 (3)",
+            "type": 3,
+            "api": "./脚本/麒麟影视 (3).py"
+        },
+        {
+            "key": "wzxxcz_968608d1f29b",
+            "name": "茶杯虎影视",
+            "type": 3,
+            "api": "./脚本/茶杯虎影视.py"
+        },
+        {
+            "key": "wzxxcz_bbed5965d583",
+            "name": "多多影视",
+            "type": 3,
+            "api": "./脚本/多多影视.py"
+        },
+        {
+            "key": "wzxxcz_2c62e818e467",
+            "name": "分享者mino",
+            "type": 3,
+            "api": "./脚本/分享者mino.py"
         },
         {
             "key": "wzxxcz_217794c4c451",
@@ -62,58 +68,16 @@
             "api": "./脚本/金牌蓝兔子_保留.py"
         },
         {
-            "key": "wzxxcz_82a9cbe6809c",
-            "name": "壹影视",
-            "type": 3,
-            "api": "./脚本/壹影视_保留.py"
-        },
-        {
             "key": "wzxxcz_0f3f79d2fbe7",
             "name": "极速追剧",
             "type": 3,
             "api": "./脚本/极速追剧_保留.py"
         },
         {
-            "key": "wzxxcz_77fb6dd73db1",
-            "name": "剧下饭4K",
-            "type": 3,
-            "api": "./脚本/剧下饭4K_保留.py"
-        },
-        {
-            "key": "wzxxcz_58a8da623293",
-            "name": "华谊影视",
-            "type": 3,
-            "api": "./脚本/华谊影视_保留.py"
-        },
-        {
-            "key": "preserved_电影猎手",
-            "name": "电影猎手",
-            "type": 3,
-            "api": "./脚本/电影猎手_保留.py"
-        },
-        {
-            "key": "preserved_豆花电影网",
-            "name": "豆花电影网",
-            "type": 3,
-            "api": "./脚本/豆花电影网_保留.py"
-        },
-        {
             "key": "preserved_分享者华谊",
             "name": "分享者华谊",
             "type": 3,
             "api": "./脚本/分享者华谊_保留.py"
-        },
-        {
-            "key": "preserved_分享者小苹果",
-            "name": "分享者小苹果",
-            "type": 3,
-            "api": "./脚本/分享者小苹果_保留.py"
-        },
-        {
-            "key": "wzxxcz_1f4d051b258c",
-            "name": "懂片",
-            "type": 3,
-            "api": "./脚本/懂片_保留.py"
         }
     ],
     "lives": [
@@ -206,12 +170,12 @@
                 "社區",
                 "xuu",
                 "最新",
-                "彩票",
+                "最新",
                 "直播",
                 "更新",
                 "社区",
                 "有趣",
-                "澳门新葡京",
+                "有趣",
                 "英皇体育",
                 "全中文AV在线",
                 "澳门皇冠赌场",
