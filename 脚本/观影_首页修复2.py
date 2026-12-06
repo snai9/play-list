@@ -279,7 +279,7 @@ class Spider(Spider):
         cookie = str((saved or {}).get("cookie") or "")
         names = {part.strip().split("=", 1)[0] for part in cookie.split(";") if "=" in part}
         return {
-            "version": "20261206-auth-status-1",
+            "version": "20261206-native-pow-1",
             "storage_path": self._auth_path,
             "file_exists": bool(self._auth_path and os.path.isfile(self._auth_path)),
             "file_readable": saved is not None,
@@ -481,9 +481,11 @@ class Spider(Spider):
 <label>密码<input name="password" type="password" autocomplete="current-password"></label>
 <label>Cookie<textarea name="cookie" rows="5" autocomplete="off" placeholder="账号密码与 Cookie 二选一"></textarea></label>
 <button type="submit">保存到电视</button><button type="button" id="clear">清除电视上的登录信息</button></form><p id="message" role="status"></p>
+<details id="storage"><summary>检查本机保存状态</summary><pre id="storage-result" style="white-space:pre-wrap;word-break:break-all"></pre></details>
 <script>var form=document.getElementById('login'),message=document.getElementById('message');
 function send(operation){var data=new URLSearchParams(new FormData(form));data.set('operation',operation);var url=new URL(location.href);url.searchParams.set('gy','save');message.textContent='正在保存';return fetch(url.toString(),{method:'POST',body:data,cache:'no-store',credentials:'omit'}).then(function(r){return r.json()}).then(function(result){message.textContent=result.message;if(result.ok)form.reset()}).catch(function(){message.textContent='无法连接电视，请确认观影已打开并重新打开本页'})}
-form.onsubmit=function(event){event.preventDefault();send('save')};document.getElementById('clear').onclick=function(){if(confirm('清除这台电视上保存的观影登录信息？'))send('clear')};</script></html>"""
+form.onsubmit=function(event){event.preventDefault();send('save')};document.getElementById('clear').onclick=function(){if(confirm('清除这台电视上保存的观影登录信息？'))send('clear')};
+document.getElementById('storage').ontoggle=function(){if(!this.open)return;var output=document.getElementById('storage-result'),url=new URL(location.href);url.searchParams.set('gy','status');url.searchParams.set('_ts',Date.now());output.textContent='正在检查电视';fetch(url.toString(),{cache:'no-store',credentials:'omit'}).then(function(r){return r.json()}).then(function(s){output.textContent='保存位置：'+s.storage_path+String.fromCharCode(10)+'文件存在：'+(s.file_exists?'是':'否')+String.fromCharCode(10)+'文件可读：'+(s.file_readable?'是':'否')+String.fromCharCode(10)+'已保存 Cookie：'+(s.saved_cookie?'是':'否')+String.fromCharCode(10)+'已保存账号密码：'+(s.saved_account?'是':'否')+String.fromCharCode(10)+'登录信息已加载：'+(s.credentials_loaded?'是':'否')+String.fromCharCode(10)+'连接状态：'+(s.last_error||(s.session_ready?'已初始化':'尚未完成连接'))+String.fromCharCode(10)+'验证进度：'+JSON.stringify(s.verification)}).catch(function(){output.textContent='读取失败，请确认观影已打开'})};</script></html>"""
 
     def destroy(self):
         try:
@@ -541,22 +543,42 @@ form.onsubmit=function(event){event.preventDefault();send('save')};document.getE
     def _needs_pow(self, html):
         return any(s in html for s in self.POW_CHECK_STRINGS)
 
-    def _solve_pow(self, n, x, t, max_seconds=6.0):
-        """Compute x ** (2 ** t) mod n, allowing other Python threads to run."""
+    def _solve_pow(self, n, x, t, max_seconds=20.0):
+        """Use Android's BigInteger in bounded chunks, with a Python fallback."""
         if not isinstance(t, int) or not 0 <= t <= 250000:
             raise ValueError("Unsupported verification work factor")
         if n <= 1 or n.bit_length() > 8192 or x < 0 or x.bit_length() > 8192:
             raise ValueError("Unsupported verification integer size")
         deadline = time.monotonic() + max_seconds
         value = x % n
-        for completed in range(0, t, 32):
+        chunk = 256
+        native = None
+        try:
+            from java import jclass
+            native = jclass("java.math.BigInteger")
+            modulus, current = native(str(n)), native(str(value))
+            exponent = native("1").shiftLeft(chunk)
+        except Exception:
+            native = None
+        self._verification.update(backend="android_big_integer" if native else "python",
+                                  completed=0, total=t, calculation_budget_seconds=max_seconds)
+        for completed in range(0, t, chunk):
             if time.monotonic() >= deadline:
                 raise TimeoutError("Verification calculation budget exceeded")
-            count = min(32, t - completed)
-            value = pow(value, 1 << count, n)
-            # sleep releases the GIL so Chaquopy can close Java/Python objects.
+            count = min(chunk, t - completed)
+            if native:
+                try:
+                    current = current.modPow(exponent if count == chunk else native("1").shiftLeft(count), modulus)
+                except Exception:
+                    value = int(str(current.toString()))
+                    native = None
+                    self._verification["backend"] = "python_fallback"
+            if not native:
+                value = pow(value, 1 << count, n)
+            self._verification["completed"] = completed + count
+            # Yield between bounded chunks so UI callbacks can acquire the GIL.
             time.sleep(0)
-        return value
+        return int(str(current.toString())) if native else value
 
     def _do_pow_if_needed(self, trigger_url, max_retry=1):
         started = time.monotonic()
@@ -615,7 +637,7 @@ form.onsubmit=function(event){event.preventDefault();send('save')};document.getE
             except requests.Timeout:
                 status["error"] = "网站验证请求超时"
             except TimeoutError:
-                status["error"] = "电视验证计算超过6秒"
+                status["error"] = "电视验证计算超过20秒"
             except requests.RequestException:
                 status["error"] = "网站验证连接失败"
             except Exception as exc:
