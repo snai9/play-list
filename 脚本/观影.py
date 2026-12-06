@@ -82,6 +82,7 @@ class Spider(Spider):
         self._dialog_open = False
         self._prompted = False
         self._auth_message = ""
+        self._verification = {}
         self._form_token = base64.urlsafe_b64encode(os.urandom(24)).decode().rstrip("=")
         self._pair_code = "%06d" % (int.from_bytes(os.urandom(4), "big") % 1000000)
         self._pair_failures = 0
@@ -145,6 +146,9 @@ class Spider(Spider):
                 ok, html = self._do_pow_if_needed(trigger)
                 if ok and not self._needs_pow(html):
                     break
+            if not ok:
+                self._last_error = self._verification.get("error") or "网站验证未通过"
+                return
             self._login_ok = self._login()
             if not self._login_ok:
                 self._last_error = "账号登录未成功，请检查登录设置"
@@ -166,6 +170,9 @@ class Spider(Spider):
                 ok, html = self._do_pow_if_needed(trigger)
                 if ok and not self._needs_pow(html):
                     break
+            if not ok:
+                self._last_error = self._verification.get("error") or "网站验证未通过"
+                return
 
         else:
             # ── 模式3：无认证 ── 仅过 PoW，只能访问公开内容
@@ -265,6 +272,26 @@ class Spider(Spider):
             return base + ("&" if "?" in base else "?") + "siteKey=" + quote("观影_py") + "&gy=login"
         except Exception:
             return ""
+
+    def _login_status(self):
+        """Read-only diagnostics. Never return credentials, pair codes or session IDs."""
+        saved = self._read_auth()
+        cookie = str((saved or {}).get("cookie") or "")
+        names = {part.strip().split("=", 1)[0] for part in cookie.split(";") if "=" in part}
+        return {
+            "version": "20261206-auth-status-1",
+            "storage_path": self._auth_path,
+            "file_exists": bool(self._auth_path and os.path.isfile(self._auth_path)),
+            "file_readable": saved is not None,
+            "saved_account": bool((saved or {}).get("username") and (saved or {}).get("password")),
+            "saved_cookie": bool(cookie),
+            "saved_cookie_fields": {key: key in names for key in ("PHPSESSID", "app_auth", "browser_verified", "browser_pow")},
+            "credentials_loaded": self._has_auth(),
+            "session_ready": self._session_ready,
+            "host": self.host,
+            "last_error": self._last_error,
+            "verification": dict(self._verification),
+        }
 
     def _needs_login(self, text, url=""):
         return ("请先登录" in text or "未登录，访问受限" in text or
@@ -407,6 +434,8 @@ class Spider(Spider):
         if not isinstance(param, dict):
             return [403, "text/plain; charset=utf-8", "请从电视上的观影登录设置打开地址"]
         action = param.get("gy", "login")
+        if action == "status":
+            return [200, "application/json; charset=utf-8", json.dumps(self._login_status(), ensure_ascii=False)]
         if action == "save":
             try:
                 content_type = str(param.get("content-type") or "").lower()
@@ -530,6 +559,9 @@ form.onsubmit=function(event){event.preventDefault();send('save')};document.getE
         return value
 
     def _do_pow_if_needed(self, trigger_url, max_retry=1):
+        started = time.monotonic()
+        status = {"stage": "request_page", "error": ""}
+        self._verification = status
         for attempt in range(max_retry):
             try:
                 hdrs = {
@@ -540,20 +572,30 @@ form.onsubmit=function(event){event.preventDefault();send('save')};document.getE
                 r = self.session.get(trigger_url, headers=hdrs, timeout=20)
                 r.encoding = r.apparent_encoding or "utf-8"
                 html = r.text
+                status["http_status"] = r.status_code
+                if r.status_code != 200:
+                    status["error"] = "验证页面 HTTP " + str(r.status_code)
+                    return False, ""
                 if not self._needs_pow(html):
+                    status["stage"] = "page_ready"
                     return True, html
+                status["stage"] = "request_challenge"
                 d = self.session.get(
                     self.host + "/res/pow",
                     headers={"Referer": trigger_url},
                     timeout=10
                 ).json()
                 if "N" not in d:
-                    time.sleep(1)
+                    status["error"] = "网站未返回完整验证题目"
                     continue
                 n = int(d["N"], 16)
                 x = int(d["x"], 16)
                 t = int(d["t"])
+                status.update(stage="calculating", work_factor=t, modulus_bits=n.bit_length())
+                calculated = time.monotonic()
                 y = self._solve_pow(n, x, t)
+                status["calculation_ms"] = int((time.monotonic() - calculated) * 1000)
+                status["stage"] = "submit_answer"
                 resp = self.session.post(
                     self.host + "/res/pow",
                     data={"y": format(y, "x")},
@@ -561,12 +603,25 @@ form.onsubmit=function(event){event.preventDefault();send('save')};document.getE
                     timeout=15
                 ).json()
                 if resp.get("success"):
+                    status["stage"] = "check_page"
                     r = self.session.get(trigger_url, headers=hdrs, timeout=8)
                     r.encoding = r.apparent_encoding or "utf-8"
-                    return not self._needs_pow(r.text), r.text
-                time.sleep(0.5)
-            except Exception:
-                time.sleep(1)
+                    ok = r.status_code == 200 and not self._needs_pow(r.text)
+                    status["stage"] = "verified" if ok else "check_failed"
+                    if not ok:
+                        status["error"] = "验证提交后网站仍要求验证"
+                    return ok, r.text
+                status["error"] = "网站未接受验证答案"
+            except requests.Timeout:
+                status["error"] = "网站验证请求超时"
+            except TimeoutError:
+                status["error"] = "电视验证计算超过6秒"
+            except requests.RequestException:
+                status["error"] = "网站验证连接失败"
+            except Exception as exc:
+                status["error"] = "网站验证异常 " + type(exc).__name__
+            finally:
+                status["elapsed_ms"] = int((time.monotonic() - started) * 1000)
         return False, ""
 
     def _get(self, u, ref=""):
