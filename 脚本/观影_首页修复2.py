@@ -1,16 +1,13 @@
 #!/usr/bin/python
 # -*- coding: utf-8 -*-
 """
-观影网站 TVBox/OK影视 爬虫  v8 - 双模式认证版
-认证优先级：
-  1. 账号密码（ext 中有 username+password）→ 自动登录，永不过期
-  2. Cookie 降级（ext 中只有 cookie）→ 兼容旧用法，cookie 失效需手动更新
-  3. 无认证 → 只能访问公开内容
-其他特性：
-  - 多域名自动检测（内置6个 + ext.hosts 自定义，优先级最高）
-  - 登录表单含全部隐藏字段，与实际接口一致
+观影。仅显示西瓜线路，登录信息保存在电视应用的私有目录。
+未配置登录时在电视弹窗输入，也可通过本机 9978 代理表单填写。
 """
 import re, json, base64, requests, time
+import hmac
+import os
+import threading
 from urllib.parse import quote
 from base.spider import Spider
 
@@ -25,6 +22,7 @@ class Spider(Spider):
     DEFAULT_LIMIT = 24
     HOME_LIST_SIZE = 20
     MIN_HOME_SIZE = 10
+    AUTH_ITEM = "guanying_login_settings"
 
     # 内置已知域名（最新可用的放第一位）
     BUILTIN_HOSTS = [
@@ -75,10 +73,20 @@ class Spider(Spider):
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/128.0.0.0 Safari/537.36"
         )
-        self.classes = {"mv": "电影", "tv": "剧集", "ac": "动漫"}
+        self.classes = {"tv": "剧集", "mv": "电影", "zy": "综艺"}
         self.username = ""
         self.password = ""
         self._login_ok = False
+        self._auth_lock = threading.RLock()
+        self._ui_refs = []
+        self._dialog_open = False
+        self._prompted = False
+        self._auth_message = ""
+        self._form_token = base64.urlsafe_b64encode(os.urandom(24)).decode().rstrip("=")
+        self._pair_code = "%06d" % (int.from_bytes(os.urandom(4), "big") % 1000000)
+        self._pair_failures = 0
+        self._pair_blocked_until = 0
+        self._auth_path = self._private_auth_path()
 
         self.session = requests.Session()
         self.session.verify = False
@@ -107,13 +115,25 @@ class Spider(Spider):
         self.host = (extra_hosts or self.BUILTIN_HOSTS)[0]
         self._extra_hosts = extra_hosts
         self._raw_cookie = raw_cookie
+        saved = self._read_auth()
+        if saved is not None:
+            self.username = str(saved.get("username") or "")
+            self.password = str(saved.get("password") or "")
+            self._raw_cookie = str(saved.get("cookie") or "")
         self._session_ready = False
         self._last_error = ""
         self.session.headers.update({"Referer": self.host + "/"})
         return True
 
     def _ensure_session(self):
+        with self._auth_lock:
+            self._prepare_session()
+
+    def _prepare_session(self):
         if self._session_ready:
+            return
+        if not self._has_auth():
+            self._last_error = "请先打开观影登录设置"
             return
         self.host = self._detect_host(self._extra_hosts)
         self.session.headers.update({"Referer": self.host + "/"})
@@ -126,6 +146,9 @@ class Spider(Spider):
                 if ok and not self._needs_pow(html):
                     break
             self._login_ok = self._login()
+            if not self._login_ok:
+                self._last_error = "账号登录未成功，请检查登录设置"
+                return
 
         elif raw_cookie:
             # ── 模式2：Cookie 降级 ── 注入 cookie 后过 PoW
@@ -152,6 +175,285 @@ class Spider(Spider):
                     break
 
         self._session_ready = True
+        self._persist_session_cookie()
+
+    def _private_auth_path(self):
+        try:
+            from java import jclass
+            app = jclass("com.chaquo.python.Python").getPlatform().getApplication()
+            return os.path.join(str(app.getFilesDir().getAbsolutePath()), "guanying", "login.json")
+        except Exception:
+            return ""
+
+    def _read_auth(self):
+        if not self._auth_path or not os.path.isfile(self._auth_path):
+            return None
+        try:
+            with open(self._auth_path, "r", encoding="utf-8") as stream:
+                data = json.load(stream)
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            self._auth_message = "本地登录信息读取失败，请重新保存"
+            return None
+
+    def _write_auth(self, data):
+        if not self._auth_path:
+            raise OSError("应用私有存储不可用")
+        folder = os.path.dirname(self._auth_path)
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        temporary = self._auth_path + ".tmp"
+        try:
+            with open(temporary, "w", encoding="utf-8") as stream:
+                os.chmod(temporary, 0o600)
+                json.dump(data, stream, ensure_ascii=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self._auth_path)
+        finally:
+            if os.path.exists(temporary):
+                os.remove(temporary)
+
+    def _has_auth(self):
+        return bool(self._raw_cookie or (self.username and self.password))
+
+    def _save_credentials(self, username, password, cookie):
+        username, password, cookie = str(username).strip(), str(password), str(cookie).strip()
+        if cookie:
+            if "=" not in cookie or any(c in cookie for c in "\r\n"):
+                raise ValueError("请粘贴完整 Cookie，格式为 名称=值; 名称=值")
+            data = {"username": "", "password": "", "cookie": cookie}
+        elif username and password:
+            data = {"username": username, "password": password, "cookie": ""}
+        else:
+            raise ValueError("请填写账号和密码，或者填写 Cookie")
+        with self._auth_lock:
+            self._write_auth(data)
+            self.username, self.password, self._raw_cookie = data["username"], data["password"], data["cookie"]
+            self.session.cookies.clear()
+            self._session_ready = False
+            self._login_ok = False
+            self._last_error = ""
+        return "已保存到本机，请返回首页或重新进入观影验证登录"
+
+    def _clear_credentials(self):
+        with self._auth_lock:
+            self._write_auth({"username": "", "password": "", "cookie": ""})
+            self.username = self.password = self._raw_cookie = ""
+            self.session.cookies.clear()
+            self._session_ready = False
+            self._login_ok = False
+        return "本机登录信息已清除"
+
+    def _persist_session_cookie(self):
+        if not self._auth_path or not self._has_auth():
+            return
+        cookie = "; ".join(c.name + "=" + c.value for c in self.session.cookies)
+        if not cookie:
+            return
+        try:
+            data = {"username": self.username, "password": self.password, "cookie": cookie}
+            if self._read_auth() != data:
+                self._write_auth(data)
+        except OSError:
+            self._auth_message = "登录已加载，但本地保存失败"
+
+    def _login_url(self):
+        try:
+            base = self.getProxyUrl(local=False)
+            if not base or not base.startswith("http"):
+                return ""
+            return base + ("&" if "?" in base else "?") + "siteKey=" + quote("观影_py") + "&gy=login"
+        except Exception:
+            return ""
+
+    def _needs_login(self, text, url=""):
+        return ("请先登录" in text or "未登录，访问受限" in text or
+                "/user/login" in url or "HTML('nologin')" in text or
+                'HTML("nologin")' in text)
+
+    def _settings_item(self):
+        return {
+            "vod_id": self.AUTH_ITEM, "vod_name": "观影登录设置", "vod_pic": "",
+            "vod_remarks": self._auth_message or ("已配置，可修改或清除" if self._has_auth() else "填写账号密码或 Cookie")
+        }
+
+    def _activity(self):
+        from java import jclass
+        try:
+            activity = jclass("com.fongmi.android.tv.App").activity()
+            if activity:
+                return activity
+        except Exception:
+            pass
+        thread = jclass("android.app.ActivityThread").currentActivityThread()
+        field = thread.getClass().getDeclaredField("mActivities")
+        field.setAccessible(True)
+        for record in field.get(thread).values().toArray():
+            paused = record.getClass().getDeclaredField("paused")
+            paused.setAccessible(True)
+            if paused.getBoolean(record):
+                continue
+            field = record.getClass().getDeclaredField("activity")
+            field.setAccessible(True)
+            return field.get(record)
+        return None
+
+    def _show_login_dialog(self):
+        if self._dialog_open:
+            return True
+        try:
+            from java import jclass, dynamic_proxy
+            activity = self._activity()
+            if activity is None:
+                return False
+            owner = self
+            run_base = dynamic_proxy(jclass("java.lang.Runnable"))
+            click_base = dynamic_proxy(jclass("android.view.View$OnClickListener"))
+            dismiss_base = dynamic_proxy(jclass("android.content.DialogInterface$OnDismissListener"))
+
+            class Click(click_base):
+                def onClick(self, view):
+                    self.callback()
+
+            class Dismiss(dismiss_base):
+                def onDismiss(self, dialog):
+                    owner._dialog_open = False
+                    owner._ui_refs = []
+
+            class Show(run_base):
+                def run(self):
+                    try:
+                        layout = jclass("android.widget.LinearLayout")(activity)
+                        layout.setOrientation(1)
+                        density = activity.getResources().getDisplayMetrics().density
+                        padding = int(18 * density)
+                        layout.setPadding(padding, padding, padding, padding)
+                        tip = jclass("android.widget.TextView")(activity)
+                        tip.setText("填写账号和密码，或者只填 Cookie。保存后重新进入观影。")
+                        layout.addView(tip)
+                        inputs = []
+                        for hint, kind in [("用户名", 1), ("密码", 129), ("Cookie（可选，与账号密码二选一）", 131201)]:
+                            edit = jclass("android.widget.EditText")(activity)
+                            edit.setHint(hint)
+                            edit.setInputType(kind)
+                            edit.setSingleLine(kind != 131201)
+                            layout.addView(edit)
+                            inputs.append(edit)
+                        inputs[0].setText(owner.username)
+                        url = owner._login_url()
+                        if url:
+                            address = jclass("android.widget.TextView")(activity)
+                            address.setText("电脑配对码 " + owner._pair_code + "\n电脑填写地址\n" + url)
+                            address.setTextIsSelectable(True)
+                            address.setTextSize(14.0)
+                            layout.addView(address)
+                        builder = jclass("android.app.AlertDialog$Builder")(activity)
+                        builder.setTitle("观影登录设置")
+                        scroll = jclass("android.widget.ScrollView")(activity)
+                        scroll.addView(layout)
+                        builder.setView(scroll)
+                        builder.setPositiveButton("保存", None)
+                        builder.setNegativeButton("取消", None)
+                        builder.setNeutralButton("清除登录", None)
+                        dialog = builder.create()
+                        dismissed = Dismiss()
+                        dialog.setOnDismissListener(dismissed)
+                        dialog.show()
+
+                        def save():
+                            try:
+                                owner._auth_message = owner._save_credentials(*(str(edit.getText()) for edit in inputs))
+                                tip.setText(owner._auth_message)
+                                dialog.dismiss()
+                                jclass("android.widget.Toast").makeText(activity, owner._auth_message, 1).show()
+                            except (ValueError, OSError) as exc:
+                                tip.setText(str(exc) if isinstance(exc, ValueError) else "保存失败，请检查应用存储")
+
+                        def clear():
+                            try:
+                                owner._auth_message = owner._clear_credentials()
+                                for edit in inputs:
+                                    edit.setText("")
+                                tip.setText(owner._auth_message)
+                            except OSError:
+                                tip.setText("清除失败，请检查应用存储")
+
+                        saved, cleared = Click(), Click()
+                        saved.callback, cleared.callback = save, clear
+                        dialog.getButton(-1).setOnClickListener(saved)
+                        dialog.getButton(-3).setOnClickListener(cleared)
+                        owner._ui_refs.extend([dialog, dismissed, saved, cleared, layout, scroll] + inputs)
+                    except Exception:
+                        owner._dialog_open = False
+                        owner._auth_message = "弹窗未能打开，请使用电脑登录页面"
+
+            runnable = Show()
+            self._dialog_open = True
+            self._ui_refs.append(runnable)
+            activity.runOnUiThread(runnable)
+            return True
+        except Exception:
+            self._dialog_open = False
+            return False
+
+    def localProxy(self, param):
+        if isinstance(param, str):
+            try:
+                param = json.loads(param)
+            except ValueError:
+                param = {}
+        headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+                   "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY"}
+        if not isinstance(param, dict):
+            return [403, "text/plain; charset=utf-8", "请从电视上的观影登录设置打开地址", headers]
+        action = param.get("gy", "login")
+        if action == "save":
+            try:
+                content_type = str(param.get("content-type") or "").lower()
+                if not content_type.startswith(("application/x-www-form-urlencoded", "application/json")):
+                    raise ValueError("请使用表单提交")
+                values = param
+                if param.get("postData"):
+                    values = json.loads(param["postData"])
+                if time.monotonic() < self._pair_blocked_until:
+                    return [429, "application/json", json.dumps({"ok": False, "message": "配对码错误次数过多，请一分钟后重试"}, ensure_ascii=False), headers]
+                token_ok = hmac.compare_digest(str(param.get("token") or ""), self._form_token)
+                form_ok = hmac.compare_digest(str(values.get("form_token") or ""), self._form_token)
+                paired = hmac.compare_digest(str(values.get("pair_code") or ""), self._pair_code)
+                if not (paired or (token_ok and form_ok)):
+                    self._pair_failures += 1
+                    if self._pair_failures >= 5:
+                        self._pair_blocked_until = time.monotonic() + 60
+                        self._pair_failures = 0
+                    return [403, "application/json", json.dumps({"ok": False, "message": "请填写电视登录窗口显示的六位配对码"}, ensure_ascii=False), headers]
+                self._pair_failures = 0
+                if values.get("operation") == "clear":
+                    message = self._clear_credentials()
+                else:
+                    message = self._save_credentials(values.get("username", ""), values.get("password", ""), values.get("cookie", ""))
+                self._auth_message = message
+                body = {"ok": True, "message": message}
+                status = 200
+            except (ValueError, TypeError):
+                body, status = {"ok": False, "message": "请填写账号密码或完整 Cookie，并重新打开页面提交"}, 400
+            except OSError:
+                body, status = {"ok": False, "message": "本机保存失败，请检查应用存储"}, 500
+            return [status, "application/json; charset=utf-8", json.dumps(body, ensure_ascii=False), headers]
+        return [200, "text/html; charset=utf-8", self._login_html(), headers]
+
+    def _login_html(self):
+        return """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>观影登录设置</title><style>body{font:18px sans-serif;max-width:560px;margin:40px auto;padding:20px;background:#f6f7f9}input,textarea,button{box-sizing:border-box;width:100%;font:inherit;padding:12px;margin:8px 0}label{display:block;margin-top:12px}button{cursor:pointer}#message{white-space:pre-wrap}</style>
+<h1>观影登录设置</h1><p>填写账号和密码，或者只填写 Cookie。信息保存在这台电视的应用私有目录。</p>
+<form id="login"><label>电视配对码<input name="pair_code" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="电视登录窗口中的六位数字" required></label>
+<label>用户名<input name="username" autocomplete="username"></label>
+<label>密码<input name="password" type="password" autocomplete="current-password"></label>
+<label>Cookie<textarea name="cookie" rows="5" autocomplete="off" placeholder="账号密码与 Cookie 二选一"></textarea></label>
+<button type="submit">保存到电视</button><button type="button" id="clear">清除电视上的登录信息</button></form><p id="message" role="status"></p>
+<script>var form=document.getElementById('login'),message=document.getElementById('message');
+function send(operation){var data=new URLSearchParams(new FormData(form));data.set('operation',operation);var url=new URL(location.href);url.searchParams.set('gy','save');message.textContent='正在保存';return fetch(url.toString(),{method:'POST',body:data,cache:'no-store',credentials:'omit'}).then(function(r){return r.json()}).then(function(result){message.textContent=result.message;if(result.ok)form.reset()}).catch(function(){message.textContent='无法连接电视，请确认观影已打开并重新打开本页'})}
+form.onsubmit=function(event){event.preventDefault();send('save')};document.getElementById('clear').onclick=function(){if(confirm('清除这台电视上保存的观影登录信息？'))send('clear')};</script></html>"""
 
     def destroy(self):
         try:
@@ -269,6 +571,8 @@ class Spider(Spider):
     def _get(self, u, ref=""):
         try:
             self._ensure_session()
+            if not self._session_ready:
+                return ""
             url = self.host + u if u.startswith("/") else u
             hdrs = {
                 "Referer": ref or self.host + "/",
@@ -279,7 +583,7 @@ class Spider(Spider):
             r = self.session.get(url, headers=hdrs, timeout=20)
             r.encoding = r.apparent_encoding or "utf-8"
 
-            if self._needs_pow(r.text) or "请先登录" in r.text:
+            if self._needs_pow(r.text) or self._needs_login(r.text, r.url):
                 # 先过 PoW
                 self._do_pow_if_needed(self.host + "/tv")
                 # 账号密码模式才能自动重新登录；cookie 模式无法自动续期
@@ -294,10 +598,13 @@ class Spider(Spider):
             if self._needs_pow(r.text):
                 self._last_error = "网站验证未通过"
                 return ""
-            if "请先登录" in r.text or "/user/login" in r.url:
+            if self._needs_login(r.text, r.url):
                 self._last_error = "登录状态已失效"
+                self._show_login_dialog()
                 return ""
             self._last_error = ""
+            with self._auth_lock:
+                self._persist_session_cookie()
             return r.text
         except requests.Timeout:
             self._last_error = "连接网站超时"
@@ -410,6 +717,9 @@ class Spider(Spider):
     def _list_from_api(self, tid, page=1, sort="uptime", genre="", region="", year="", lang="", quality="", status=""):
         if not tid:
             return []
+        if tid == "zy":
+            tid = "tv"
+            genre = genre or "真人秀_脱口秀"
         params = {
             "page": page,
             "sort": str(sort).strip() if sort else "uptime",
@@ -449,7 +759,7 @@ class Spider(Spider):
     def _suggest_items(self, tid=""):
         arr = []
         seen = set()
-        cats = [tid] if tid else ["tv", "mv", "ac"]
+        cats = [tid] if tid else ["tv", "mv", "zy"]
         for cat in cats:
             videos = self._list_from_api(cat, page=1, sort="uptime")
             if not videos and self._last_error:
@@ -510,15 +820,27 @@ class Spider(Spider):
             {"key": "year", "name": "年份", "value": year_opts},
             {"key": "status", "name": "状态", "value": status_opts},
         ]
-        return {k: one for k in self.classes}
+        filters = {k: list(one) for k in self.classes}
+        filters["zy"] = [item if item["key"] != "genre" else {
+            "key": "genre", "name": "类型", "value": [
+                {"n": "全部综艺", "v": ""},
+                {"n": "真人秀", "v": "真人秀"},
+                {"n": "脱口秀", "v": "脱口秀"}
+            ]
+        } for item in one]
+        return filters
 
     def homeContent(self, filter=False):
+        if not self._has_auth() and not self._prompted:
+            self._prompted = self._show_login_dialog()
         return {
             "class": [{"type_id": k, "type_name": v} for k, v in self.classes.items()],
             "filters": self._build_filters()
         }
 
     def homeVideoContent(self):
+        if not self._has_auth():
+            return {"list": [self._settings_item()]}
         self._last_error = ""
         items = self._suggest_items("")
         if not items and self._last_error:
@@ -528,10 +850,12 @@ class Spider(Spider):
                 "vod_pic": "",
                 "vod_remarks": self._last_error
             }]
-        return {"list": items}
+        return {"list": [self._settings_item()] + items}
 
     def categoryContent(self, tid, pg, filter, extend):
         tid = str(tid).strip()
+        if tid not in self.classes:
+            return {"list": [], "page": 1, "pagecount": 1, "limit": 24, "total": 0}
         page = int(pg) if str(pg).isdigit() else 1
         params = {"sort": "uptime", "genre": "", "region": "", "year": "", "status": ""}
         ext = {}
@@ -646,7 +970,7 @@ class Spider(Spider):
                         html = r.text
 
                 # 登录态失效
-                if "请先登录" in html or "login" in r.url:
+                if self._needs_login(html, r.url):
                     if self.username and self.password:
                         self._do_pow_if_needed(f"{self.host}/tv")
                         self._login_ok = self._login()
@@ -684,10 +1008,19 @@ class Spider(Spider):
         return meta
 
     def detailContent(self, ids):
+        if ids and ids[0] == self.AUTH_ITEM:
+            self._show_login_dialog()
+            address = self._login_url()
+            return {"list": [{
+                "vod_id": self.AUTH_ITEM, "vod_name": "观影登录设置",
+                "vod_content": "在电视弹窗填写账号密码，或者填写 Cookie。信息保存在本机。\n电脑配对码 " + self._pair_code + "\n" +
+                    ("电脑填写地址\n" + address if address else "请在电视上输入登录信息"),
+                "vod_play_from": "", "vod_play_url": ""
+            }]}
         if ids and ids[0] == "guanying_connection_status":
             return {"list": [{
                 "vod_id": ids[0], "vod_name": "观影连接状态",
-                "vod_content": "首页修复2。" + self._last_error,
+                "vod_content": "观影本地登录版。" + self._last_error,
                 "vod_play_from": "", "vod_play_url": ""
             }]}
         item = self._b64d(ids[0])
@@ -714,7 +1047,7 @@ class Spider(Spider):
             if not isinstance(line, dict):
                 continue
             name = line.get("t", "在线播放")
-            if any(kw in name for kw in self.SKIP_KEYWORDS):
+            if "西瓜" not in name or any(kw in name for kw in self.SKIP_KEYWORDS):
                 continue
             eps = self._parse_episodes(line.get("list", []))
             if not eps:
@@ -728,8 +1061,7 @@ class Spider(Spider):
             pu.append("#".join(encoded))
 
         if not pf:
-            pf = ["在线播放"]
-            pu = [f"正片${self._b64e({'line': vid, 'ep': 1, 'ep_name': '正片', 'vid': vid, 'dir': dr})}"]
+            return {"list": [], "msg": self._last_error or "本片暂无西瓜线路"}
 
         # ── Step 4：补充详情元数据 ──
         meta = self._parse_detail_meta(html)
@@ -751,6 +1083,8 @@ class Spider(Spider):
         }
 
     def playerContent(self, flag, id, vipFlags):
+        if "西瓜" not in str(flag):
+            return {"parse": 0, "jx": 0, "url": ""}
         if not id or id == "noop":
             return {"parse": 0, "jx": 0, "url": ""}
         payload = self._b64d(id)
@@ -764,7 +1098,7 @@ class Spider(Spider):
         if url and url.startswith("http"):
             return {"parse": 0, "jx": 0, "url": url,
                     "header": {"User-Agent": self.ua, "Referer": self.host + f"/{dr}/{vid}"}}
-        return {"parse": 0, "jx": 1, "url": f"{self.host}/py/{line_i}/{ep_idx}"}
+        return {"parse": 0, "jx": 0, "url": "", "msg": "西瓜线路解析失败"}
 
     def _fetch_play_url(self, line_i, ep_idx, vid="", dr="tv"):
         if not line_i:
@@ -832,5 +1166,6 @@ class Spider(Spider):
         items = [
             self._vod(v.get("title", ""), v.get("id", ""), v.get("dir", "mv"), v.get("year", ""), v)
             for v in (d if isinstance(d, list) else [])
+            if v.get("dir") in ("tv", "mv")
         ]
         return {"list": items, "page": 1, "pagecount": 1, "limit": 30, "total": len(items)}
