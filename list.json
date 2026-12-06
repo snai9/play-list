@@ -1,5 +1,5 @@
 {
-    "wallpaper": "https://gh-proxy.com/https://raw.githubusercontent.com/snai9/play-list/main/bg2s.png",
+    "wallpaper": "https://gh-proxy.com/https://raw.githubusercontent.com/snai9/play-list/main/bg2lite.png",
     "sites": [
         {
             "key": "1",
@@ -14,7 +14,7 @@
             "searchable": 1,
             "quickSearch": 1,
             "filterable": 1,
-            "api": "./脚本/观影_去广告2.py",
+            "api": "./脚本/观影_低内存.py",
             "order_num": 5,
             "ext": {
                 "username": "",

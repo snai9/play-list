@@ -7,6 +7,7 @@
 import re, json, base64, requests, time
 import hmac
 import os
+import sys
 import threading
 from urllib.parse import quote, urljoin, urlsplit, parse_qs
 from base.spider import Spider
@@ -23,6 +24,7 @@ class Spider(Spider):
     HOME_LIST_SIZE = 20
     MIN_HOME_SIZE = 10
     AUTH_ITEM = "guanying_login_settings"
+    MANIFEST_CACHE_BYTES = 1024 * 1024
 
     # 内置已知域名（最新可用的放第一位）
     BUILTIN_HOSTS = [
@@ -84,6 +86,10 @@ class Spider(Spider):
         self._auth_message = ""
         self._verification = {}
         self._login_qr_status = {"state": "not_opened"}
+        self._wallpaper_status = {"state": "not_checked"}
+        self._wallpaper_lock = threading.RLock()
+        self._wallpaper_next_check = 0
+        self._login_images = []
         self._form_token = base64.urlsafe_b64encode(os.urandom(24)).decode().rstrip("=")
         self._pair_code = "%06d" % (int.from_bytes(os.urandom(4), "big") % 1000000)
         self._pair_failures = 0
@@ -135,7 +141,103 @@ class Spider(Spider):
                 self._ad_enabled = json.load(stream).get("filter_ads", self._ad_enabled) is not False
         except (OSError, ValueError, AttributeError):
             pass
+        self._prepare_wallpaper_cache()
         return True
+
+    def _prepare_wallpaper_cache(self):
+        """Downsample only the client's cached wallpaper, before another page opens.
+
+        A smaller downloaded wallpaper can still be enlarged by the client when
+        it builds its snapshot. Bound the actual snapshot which createFromPath
+        decodes on each new Activity. Keep the original intact on every failure.
+        """
+        with self._wallpaper_lock:
+            now = time.monotonic()
+            if now < self._wallpaper_next_check:
+                return
+            self._wallpaper_next_check = now + 30
+            bitmap, stream, temporary = None, None, ""
+            try:
+                from java import jclass
+                file = jclass("com.github.catvod.utils.Path").wallCache()
+                path = str(file.getAbsolutePath())
+                if not os.path.isfile(path):
+                    self._wallpaper_status = {"state": "no_cache"}
+                    return
+                original = os.stat(path)
+                factory = jclass("android.graphics.BitmapFactory")
+                options_class = jclass("android.graphics.BitmapFactory$Options")
+                bounds = options_class()
+                bounds.inJustDecodeBounds = True
+                factory.decodeFile(path, bounds)
+                width, height = int(bounds.outWidth), int(bounds.outHeight)
+                if width <= 0 or height <= 0:
+                    self._wallpaper_status = {"state": "unreadable_kept"}
+                    return
+                if width <= 640 and height <= 360:
+                    if self._wallpaper_status.get("state") != "resized":
+                        self._wallpaper_status = {"state": "within_limit", "width": width, "height": height}
+                    return
+                sample = 1
+                while width / sample > 640 or height / sample > 360:
+                    sample *= 2
+                options = options_class()
+                options.inSampleSize = sample
+                options.inScaled = False
+                bitmap = factory.decodeFile(path, options)
+                if bitmap is None:
+                    raise ValueError("背景缓存缩图失败")
+                small_width, small_height = int(bitmap.getWidth()), int(bitmap.getHeight())
+                if small_width > 640 or small_height > 360:
+                    raise ValueError("背景缓存尺寸仍然过大")
+                temporary = path + ".guanying-small.tmp"
+                stream = jclass("java.io.FileOutputStream")(temporary)
+                if not bitmap.compress(jclass("android.graphics.Bitmap$CompressFormat").JPEG, 85, stream):
+                    raise OSError("背景缓存保存失败")
+                stream.flush()
+                stream.close()
+                stream = None
+                current = os.stat(path)
+                if (current.st_mtime_ns, current.st_size) != (original.st_mtime_ns, original.st_size):
+                    self._wallpaper_status = {"state": "changed_retry"}
+                    return
+                os.replace(temporary, path)
+                self._wallpaper_status = {"state": "resized", "original_width": width,
+                    "original_height": height, "width": small_width, "height": small_height}
+            except ImportError:
+                self._wallpaper_status = {"state": "unavailable"}
+            except Exception as exc:
+                self._wallpaper_status = {"state": "original_kept", "error": type(exc).__name__}
+            finally:
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+                if bitmap is not None:
+                    try:
+                        bitmap.recycle()
+                    except Exception:
+                        pass
+                if temporary and os.path.isfile(temporary):
+                    try:
+                        os.remove(temporary)
+                    except OSError:
+                        pass
+
+    def _memory_status(self):
+        status = {"wallpaper": dict(self._wallpaper_status)}
+        with self._manifest_lock:
+            status["manifest_cached_bytes"] = sum(sys.getsizeof(item["body"]) for item in self._manifests.values() if "body" in item)
+            status["manifest_cache_limit_bytes"] = self.MANIFEST_CACHE_BYTES
+        try:
+            from java import jclass
+            runtime = jclass("java.lang.Runtime").getRuntime()
+            status["java_heap_max_mb"] = round(runtime.maxMemory() / 1048576.0, 1)
+            status["java_heap_used_mb"] = round((runtime.totalMemory() - runtime.freeMemory()) / 1048576.0, 1)
+        except Exception:
+            pass
+        return status
 
     def _playback_settings_path(self):
         return os.path.join(os.path.dirname(self._auth_path), "playback.json") if self._auth_path else ""
@@ -310,7 +412,7 @@ class Spider(Spider):
         cookie = str((saved or {}).get("cookie") or "")
         names = {part.strip().split("=", 1)[0] for part in cookie.split(";") if "=" in part}
         return {
-            "version": "20261207-ad-filter-2",
+            "version": "20261207-low-memory-1",
             "storage_path": self._auth_path,
             "file_exists": bool(self._auth_path and os.path.isfile(self._auth_path)),
             "file_readable": saved is not None,
@@ -325,6 +427,7 @@ class Spider(Spider):
             "login_qr": dict(self._login_qr_status),
             "filter_ads": self._ad_enabled,
             "ad_filter": dict(self._ad_status),
+            "memory": self._memory_status(),
         }
 
     def _login_qr_bitmap(self, url):
@@ -384,9 +487,21 @@ class Spider(Spider):
             return field.get(record)
         return None
 
+    def _release_login_views(self):
+        # Called on the Android UI thread after dismissal or a failed build.
+        for view in self._login_images:
+            try:
+                view.setImageDrawable(None)
+            except Exception:
+                pass
+        self._login_images = []
+        self._ui_refs = []
+        self._dialog_open = False
+
     def _show_login_dialog(self):
         if self._dialog_open:
             return True
+        self._prepare_wallpaper_cache()
         try:
             from java import jclass, dynamic_proxy
             activity = self._activity()
@@ -403,8 +518,7 @@ class Spider(Spider):
 
             class Dismiss(dismiss_base):
                 def onDismiss(self, dialog):
-                    owner._dialog_open = False
-                    owner._ui_refs = []
+                    owner._release_login_views()
 
             class Show(run_base):
                 def run(self):
@@ -429,6 +543,7 @@ class Spider(Spider):
                                 qr.getDrawable().setFilterBitmap(False)
                                 qr.setContentDescription("观影手机登录设置二维码")
                                 qr.setFocusable(False)
+                                owner._login_images.append(qr)
                                 size = int(200 * density)
                                 pairing.addView(qr, jclass("android.widget.LinearLayout$LayoutParams")(size, size))
                                 owner._ui_refs.extend([qr, bitmap])
@@ -490,7 +605,7 @@ class Spider(Spider):
                         dialog.getButton(-3).setOnClickListener(cleared)
                         owner._ui_refs.extend([dialog, dismissed, saved, cleared, layout, scroll] + inputs)
                     except Exception:
-                        owner._dialog_open = False
+                        owner._release_login_views()
                         owner._auth_message = "弹窗未能打开，请使用电脑登录页面"
 
             runnable = Show()
@@ -575,6 +690,8 @@ document.getElementById('ad-filter').onclick=function(){send('ad_filter')};
 document.getElementById('storage').ontoggle=function(){if(!this.open)return;var output=document.getElementById('storage-result'),url=new URL(location.href);url.searchParams.set('gy','status');url.searchParams.set('_ts',Date.now());output.textContent='正在检查电视';fetch(url.toString(),{cache:'no-store',credentials:'omit'}).then(function(r){return r.json()}).then(function(s){output.textContent='保存位置：'+s.storage_path+String.fromCharCode(10)+'文件存在：'+(s.file_exists?'是':'否')+String.fromCharCode(10)+'文件可读：'+(s.file_readable?'是':'否')+String.fromCharCode(10)+'已保存 Cookie：'+(s.saved_cookie?'是':'否')+String.fromCharCode(10)+'已保存账号密码：'+(s.saved_account?'是':'否')+String.fromCharCode(10)+'登录信息已加载：'+(s.credentials_loaded?'是':'否')+String.fromCharCode(10)+'连接状态：'+(s.last_error||(s.session_ready?'已初始化':'尚未完成连接'))+String.fromCharCode(10)+'验证进度：'+JSON.stringify(s.verification)+String.fromCharCode(10)+'广告过滤：'+(s.filter_ads?'开启':'关闭')+String.fromCharCode(10)+JSON.stringify(s.ad_filter)}).catch(function(){output.textContent='读取失败，请确认观影已打开'})};</script></html>""".replace("__AD_CHECKED__", "checked" if self._ad_enabled else "")
 
     def destroy(self):
+        with self._manifest_lock:
+            self._manifests.clear()
         try:
             self.session.close()
         except Exception:
@@ -996,6 +1113,7 @@ document.getElementById('storage').ontoggle=function(){if(!this.open)return;var 
         return filters
 
     def homeContent(self, filter=False):
+        self._prepare_wallpaper_cache()
         if not self._has_auth() and not self._prompted:
             self._prompted = self._show_login_dialog()
         return {
@@ -1430,10 +1548,12 @@ document.getElementById('storage').ontoggle=function(){if(!this.open)return;var 
             if master or "#EXT-X-ENDLIST" in text:
                 entry["body"] = body
                 entry["status"] = dict(status)
-            if sum(len(item.get("body", "")) for item in self._manifests.values()) > 4 * 1024 * 1024:
+            if sum(sys.getsizeof(item["body"]) for item in self._manifests.values() if "body" in item) > self.MANIFEST_CACHE_BYTES:
                 for item in self._manifests.values():
                     if item is not entry:
                         item.pop("body", None)
+                if sys.getsizeof(body) > self.MANIFEST_CACHE_BYTES:
+                    entry.pop("body", None)
         return body
 
     def _serve_manifest(self, token):
