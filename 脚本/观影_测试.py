@@ -402,10 +402,10 @@ class Spider(Spider):
                 param = json.loads(param)
             except ValueError:
                 param = {}
-        headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
-                   "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY"}
+        # OK影视2.5不能将Python字典响应头转为Java的Map<String, String>。
+        # 使用三项代理协议；页面不回显凭据，保存只接受POST表单。
         if not isinstance(param, dict):
-            return [403, "text/plain; charset=utf-8", "请从电视上的观影登录设置打开地址", headers]
+            return [403, "text/plain; charset=utf-8", "请从电视上的观影登录设置打开地址"]
         action = param.get("gy", "login")
         if action == "save":
             try:
@@ -416,7 +416,7 @@ class Spider(Spider):
                 if param.get("postData"):
                     values = json.loads(param["postData"])
                 if time.monotonic() < self._pair_blocked_until:
-                    return [429, "application/json", json.dumps({"ok": False, "message": "配对码错误次数过多，请一分钟后重试"}, ensure_ascii=False), headers]
+                    return [429, "application/json", json.dumps({"ok": False, "message": "配对码错误次数过多，请一分钟后重试"}, ensure_ascii=False)]
                 token_ok = hmac.compare_digest(str(param.get("token") or ""), self._form_token)
                 form_ok = hmac.compare_digest(str(values.get("form_token") or ""), self._form_token)
                 paired = hmac.compare_digest(str(values.get("pair_code") or ""), self._pair_code)
@@ -425,7 +425,7 @@ class Spider(Spider):
                     if self._pair_failures >= 5:
                         self._pair_blocked_until = time.monotonic() + 60
                         self._pair_failures = 0
-                    return [403, "application/json", json.dumps({"ok": False, "message": "请填写电视登录窗口显示的六位配对码"}, ensure_ascii=False), headers]
+                    return [403, "application/json", json.dumps({"ok": False, "message": "请填写电视登录窗口显示的六位配对码"}, ensure_ascii=False)]
                 self._pair_failures = 0
                 if values.get("operation") == "clear":
                     message = self._clear_credentials()
@@ -438,11 +438,12 @@ class Spider(Spider):
                 body, status = {"ok": False, "message": "请填写账号密码或完整 Cookie，并重新打开页面提交"}, 400
             except OSError:
                 body, status = {"ok": False, "message": "本机保存失败，请检查应用存储"}, 500
-            return [status, "application/json; charset=utf-8", json.dumps(body, ensure_ascii=False), headers]
-        return [200, "text/html; charset=utf-8", self._login_html(), headers]
+            return [status, "application/json; charset=utf-8", json.dumps(body, ensure_ascii=False)]
+        return [200, "text/html; charset=utf-8", self._login_html()]
 
     def _login_html(self):
         return """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="referrer" content="no-referrer"><meta http-equiv="Cache-Control" content="no-store">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>观影登录设置</title><style>body{font:18px sans-serif;max-width:560px;margin:40px auto;padding:20px;background:#f6f7f9}input,textarea,button{box-sizing:border-box;width:100%;font:inherit;padding:12px;margin:8px 0}label{display:block;margin-top:12px}button{cursor:pointer}#message{white-space:pre-wrap}</style>
 <h1>观影登录设置</h1><p>填写账号和密码，或者只填写 Cookie。信息保存在这台电视的应用私有目录。</p>
