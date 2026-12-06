@@ -8,6 +8,12 @@
             "api": "./脚本/豆瓣.py"
         },
         {
+            "key": "manual_test_dashixiong",
+            "name": "大师兄影视（测试）",
+            "type": 3,
+            "api": "./脚本/大师兄影视_测试.py"
+        },
+        {
             "key": "wzxxcz_1701585ea278",
             "name": "河豚",
             "type": 3,
