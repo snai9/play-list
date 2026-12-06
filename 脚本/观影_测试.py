@@ -104,9 +104,20 @@ class Spider(Spider):
             except Exception:
                 raw_cookie = extend  # 兼容直接传 cookie 字符串的旧用法
 
-        # 自动探测可用域名
-        self.host = self._detect_host(extra_hosts)
+        self.host = (extra_hosts or self.BUILTIN_HOSTS)[0]
+        self._extra_hosts = extra_hosts
+        self._raw_cookie = raw_cookie
+        self._session_ready = False
+        self._last_error = ""
         self.session.headers.update({"Referer": self.host + "/"})
+        return True
+
+    def _ensure_session(self):
+        if self._session_ready:
+            return
+        self.host = self._detect_host(self._extra_hosts)
+        self.session.headers.update({"Referer": self.host + "/"})
+        raw_cookie = self._raw_cookie
 
         if self.username and self.password:
             # ── 模式1：账号密码 ── 先 PoW，再登录
@@ -139,6 +150,8 @@ class Spider(Spider):
                 ok, html = self._do_pow_if_needed(trigger)
                 if ok and not self._needs_pow(html):
                     break
+
+        self._session_ready = True
 
     def destroy(self):
         try:
@@ -255,6 +268,7 @@ class Spider(Spider):
 
     def _get(self, u, ref=""):
         try:
+            self._ensure_session()
             url = self.host + u if u.startswith("/") else u
             hdrs = {
                 "Referer": ref or self.host + "/",
@@ -274,14 +288,33 @@ class Spider(Spider):
                 r = self.session.get(url, headers=hdrs, timeout=20)
                 r.encoding = r.apparent_encoding or "utf-8"
 
+            if r.status_code != 200:
+                self._last_error = "网站返回 HTTP " + str(r.status_code)
+                return ""
+            if self._needs_pow(r.text):
+                self._last_error = "网站验证未通过"
+                return ""
+            if "请先登录" in r.text or "/user/login" in r.url:
+                self._last_error = "登录状态已失效"
+                return ""
+            self._last_error = ""
             return r.text
-        except Exception:
+        except requests.Timeout:
+            self._last_error = "连接网站超时"
+            return ""
+        except requests.RequestException:
+            self._last_error = "连接网站失败"
+            return ""
+        except Exception as exc:
+            self._last_error = "脚本异常 " + type(exc).__name__
             return ""
 
     def _json_get(self, u, ref=""):
         try:
             return json.loads(self._get(u, ref))
-        except Exception:
+        except (ValueError, TypeError):
+            if not self._last_error:
+                self._last_error = "网站未返回有效数据"
             return {}
 
     def _b64e(self, o):
@@ -392,6 +425,10 @@ class Spider(Spider):
         d = self._json_get(url, self.host + f"/{tid}")
         if not isinstance(d, dict):
             return []
+        if "inlist" not in d:
+            if not self._last_error:
+                self._last_error = "网站未返回片单，可能需要重新验证或登录"
+            return []
         inlist = d.get("inlist", {})
         if not isinstance(inlist, dict):
             return []
@@ -414,7 +451,10 @@ class Spider(Spider):
         seen = set()
         cats = [tid] if tid else ["tv", "mv", "ac"]
         for cat in cats:
-            for v in self._list_from_api(cat, page=1, sort="uptime"):
+            videos = self._list_from_api(cat, page=1, sort="uptime")
+            if not videos and self._last_error:
+                break
+            for v in videos:
                 key = v["vod_id"]
                 if key in seen:
                     continue
@@ -422,7 +462,7 @@ class Spider(Spider):
                 arr.append(v)
             if len(arr) >= self.HOME_LIST_SIZE:
                 break
-        if len(arr) < self.MIN_HOME_SIZE:
+        if len(arr) < self.MIN_HOME_SIZE and not self._last_error:
             for cat in ["tv", "mv"]:
                 if len(arr) >= self.HOME_LIST_SIZE:
                     break
@@ -472,15 +512,23 @@ class Spider(Spider):
         ]
         return {k: one for k in self.classes}
 
-    def homeContent(self, filter):
+    def homeContent(self, filter=False):
         return {
             "class": [{"type_id": k, "type_name": v} for k, v in self.classes.items()],
-            "list": self._suggest_items(""),
             "filters": self._build_filters()
         }
 
     def homeVideoContent(self):
-        return {"list": self._suggest_items("")}
+        self._last_error = ""
+        items = self._suggest_items("")
+        if not items and self._last_error:
+            items = [{
+                "vod_id": "guanying_connection_status",
+                "vod_name": "观影连接未完成",
+                "vod_pic": "",
+                "vod_remarks": self._last_error
+            }]
+        return {"list": items}
 
     def categoryContent(self, tid, pg, filter, extend):
         tid = str(tid).strip()
@@ -545,6 +593,7 @@ class Spider(Spider):
         抓取播放页 HTML，自动处理 PoW。
         优先用 session.get，遇到 PoW 再触发解题，最多重试 max_retries 次。
         """
+        self._ensure_session()
         for attempt in range(max_retries):
             try:
                 r = self.session.get(url, headers=headers, timeout=20)
@@ -573,6 +622,7 @@ class Spider(Spider):
           2. 若遇 PoW → 解题后重试
           3. 若登录态失效（含 "请先登录"）→ 重新登录后再试
         """
+        self._ensure_session()
         detail_url = f"{self.host}/{dr}/{vid}"
         ref = f"{self.host}/{dr}"
         hdrs = {
@@ -634,6 +684,12 @@ class Spider(Spider):
         return meta
 
     def detailContent(self, ids):
+        if ids and ids[0] == "guanying_connection_status":
+            return {"list": [{
+                "vod_id": ids[0], "vod_name": "观影连接状态",
+                "vod_content": "首页修复2。" + self._last_error,
+                "vod_play_from": "", "vod_play_url": ""
+            }]}
         item = self._b64d(ids[0])
         if not isinstance(item, dict):
             return {"list": []}
@@ -713,6 +769,7 @@ class Spider(Spider):
     def _fetch_play_url(self, line_i, ep_idx, vid="", dr="tv"):
         if not line_i:
             return ""
+        self._ensure_session()
         page_url = f"{self.host}/py/{line_i}/{ep_idx}"
         ref = f"{self.host}/{dr}/{vid}" if vid else f"{self.host}/{dr}"
         hdrs = {

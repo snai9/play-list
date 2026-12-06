@@ -9,12 +9,12 @@
         },
         {
             "key": "观影_py",
-            "name": "🎬观影┃修复测试",
+            "name": "🎬观影┃首页修复2",
             "type": 3,
             "searchable": 1,
             "quickSearch": 1,
             "filterable": 1,
-            "api": "./脚本/观影_测试.py",
+            "api": "./脚本/观影_首页修复2.py",
             "order_num": 5,
             "ext": {
                 "username": "",
@@ -27,7 +27,7 @@
                     "https://www.xn--dpqv20e8ug6r8a.com",
                     "https://www.xn--10vr61a3xc5x3b.com"
                 ],
-                "cookie": "browser_verified=09bc26b07077532c34fb947f; PHPSESSID=2f96bf88b799d962026652a05a35a6e4; app_auth=60ee5FUAmwRJCZQOulhOPv33va0bChahiWKRZ9rxyRvcqjNIN-9c4AkF_MowXlTcqCLe"
+                "cookie": "browser_verified=14c053a4b5401ad513e51f14; PHPSESSID=2f96bf88b799d962026652a05a35a6e4; app_auth=60ee5FUAmwRJCZQOulhOPv33va0bChahiWKRZ9rxyRvcqjNIN-9c4AkF_MowXlTcqCLe"
             }
         },
         {
