@@ -280,7 +280,7 @@ class Spider(Spider):
         cookie = str((saved or {}).get("cookie") or "")
         names = {part.strip().split("=", 1)[0] for part in cookie.split(";") if "=" in part}
         return {
-            "version": "20261206-login-qr-1",
+            "version": "20261206-login-qr-2",
             "storage_path": self._auth_path,
             "file_exists": bool(self._auth_path and os.path.isfile(self._auth_path)),
             "file_readable": saved is not None,
@@ -299,9 +299,21 @@ class Spider(Spider):
         # Reuse the client's local encoder; the payload is only the LAN settings URL.
         try:
             from java import jclass
-            bitmap = jclass("com.fongmi.android.tv.utils.QRCode").getBitmap(url, 200, 4)
+            backend = "client_helper"
+            try:
+                bitmap = jclass("com.fongmi.android.tv.utils.QRCode").getBitmap(url, 200, 4)
+            except Exception:
+                bitmap = None
+            if bitmap is None:
+                backend = "zxing"
+                writer = jclass("com.google.zxing.MultiFormatWriter")()
+                matrix = writer.encode(url, jclass("com.google.zxing.BarcodeFormat").QR_CODE, 1, 1)
+                width, height = matrix.getWidth(), matrix.getHeight()
+                pixels = [-16777216 if matrix.get(x, y) else -1 for y in range(height) for x in range(width)]
+                bitmap = jclass("android.graphics.Bitmap").createBitmap(width, height, jclass("android.graphics.Bitmap$Config").ARGB_8888)
+                bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
             if bitmap is not None and bitmap.getWidth() > 0:
-                self._login_qr_status = {"state": "ready", "width": bitmap.getWidth(), "height": bitmap.getHeight()}
+                self._login_qr_status = {"state": "ready", "backend": backend, "width": bitmap.getWidth(), "height": bitmap.getHeight()}
                 return bitmap
             self._login_qr_status = {"state": "unavailable"}
         except Exception as exc:
@@ -382,6 +394,7 @@ class Spider(Spider):
                             if bitmap is not None:
                                 qr = jclass("android.widget.ImageView")(activity)
                                 qr.setImageBitmap(bitmap)
+                                qr.getDrawable().setFilterBitmap(False)
                                 qr.setContentDescription("观影手机登录设置二维码")
                                 qr.setFocusable(False)
                                 size = int(200 * density)
