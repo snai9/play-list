@@ -37,10 +37,10 @@
             "api": "./脚本/大师兄影视_测试.py"
         },
         {
-            "key": "wzxxcz_1701585ea278",
-            "name": "河豚",
+            "key": "wzxxcz_fdf9a3930b9b",
+            "name": "分享者小苹果",
             "type": 3,
-            "api": "./脚本/河豚.py"
+            "api": "./脚本/分享者小苹果.py"
         },
         {
             "key": "wzxxcz_d57830bd980b",
@@ -49,28 +49,28 @@
             "api": "./脚本/河豚1.py"
         },
         {
+            "key": "wzxxcz_1701585ea278",
+            "name": "河豚",
+            "type": 3,
+            "api": "./脚本/河豚.py"
+        },
+        {
+            "key": "wzxxcz_88e47b655247",
+            "name": "OK看剧网",
+            "type": 3,
+            "api": "./脚本/OK看剧网.py"
+        },
+        {
+            "key": "wzxxcz_1f4d051b258c",
+            "name": "懂片",
+            "type": 3,
+            "api": "./脚本/懂片.py"
+        },
+        {
             "key": "wzxxcz_74736a7fce26",
             "name": "MiaoKan4K",
             "type": 3,
             "api": "./脚本/MiaoKan4K.py"
-        },
-        {
-            "key": "wzxxcz_2e6b461af534",
-            "name": "影探聚合",
-            "type": 3,
-            "api": "./脚本/影探聚合.py"
-        },
-        {
-            "key": "wzxxcz_9a06c1126986",
-            "name": "麒麟影视 (3)",
-            "type": 3,
-            "api": "./脚本/麒麟影视 (3).py"
-        },
-        {
-            "key": "wzxxcz_968608d1f29b",
-            "name": "茶杯虎影视",
-            "type": 3,
-            "api": "./脚本/茶杯虎影视.py"
         },
         {
             "key": "wzxxcz_bbed5965d583",
@@ -79,10 +79,10 @@
             "api": "./脚本/多多影视.py"
         },
         {
-            "key": "wzxxcz_2c62e818e467",
-            "name": "分享者mino",
+            "key": "wzxxcz_2e6b461af534",
+            "name": "影探聚合",
             "type": 3,
-            "api": "./脚本/分享者mino.py"
+            "api": "./脚本/影探聚合.py"
         },
         {
             "key": "wzxxcz_217794c4c451",
