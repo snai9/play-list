@@ -8,7 +8,7 @@ import re, json, base64, requests, time
 import hmac
 import os
 import threading
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlsplit, parse_qs
 from base.spider import Spider
 
 requests.packages.urllib3.disable_warnings(
@@ -89,6 +89,10 @@ class Spider(Spider):
         self._pair_failures = 0
         self._pair_blocked_until = 0
         self._auth_path = self._private_auth_path()
+        self._ad_enabled = True
+        self._ad_status = {"state": "idle"}
+        self._manifest_lock = threading.RLock()
+        self._manifests = {}
 
         self.session = requests.Session()
         self.session.verify = False
@@ -106,6 +110,7 @@ class Spider(Spider):
                 self.username = cfg.get("username", "")
                 self.password = cfg.get("password", "")
                 raw_cookie = cfg.get("cookie", "")
+                self._ad_enabled = cfg.get("filter_ads", True) not in (False, 0, "false")
                 h = cfg.get("hosts", [])
                 if isinstance(h, str):
                     extra_hosts = [x.strip().rstrip("/") for x in h.split(",") if x.strip()]
@@ -125,7 +130,32 @@ class Spider(Spider):
         self._session_ready = False
         self._last_error = ""
         self.session.headers.update({"Referer": self.host + "/"})
+        try:
+            with open(self._playback_settings_path(), "r", encoding="utf-8") as stream:
+                self._ad_enabled = json.load(stream).get("filter_ads", self._ad_enabled) is not False
+        except (OSError, ValueError, AttributeError):
+            pass
         return True
+
+    def _playback_settings_path(self):
+        return os.path.join(os.path.dirname(self._auth_path), "playback.json") if self._auth_path else ""
+
+    def _save_ad_setting(self, enabled):
+        path = self._playback_settings_path()
+        if not path:
+            raise OSError("应用私有存储不可用")
+        with self._auth_lock:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            temporary = path + ".tmp"
+            try:
+                with open(temporary, "w", encoding="utf-8") as stream:
+                    json.dump({"filter_ads": bool(enabled)}, stream)
+                os.replace(temporary, path)
+            finally:
+                if os.path.exists(temporary):
+                    os.remove(temporary)
+            self._ad_enabled = bool(enabled)
+        return "广告过滤已" + ("开启" if enabled else "关闭") + "，请重新打开剧集生效"
 
     def _ensure_session(self):
         with self._auth_lock:
@@ -280,7 +310,7 @@ class Spider(Spider):
         cookie = str((saved or {}).get("cookie") or "")
         names = {part.strip().split("=", 1)[0] for part in cookie.split(";") if "=" in part}
         return {
-            "version": "20261206-login-qr-2",
+            "version": "20261206-ad-filter-1",
             "storage_path": self._auth_path,
             "file_exists": bool(self._auth_path and os.path.isfile(self._auth_path)),
             "file_readable": saved is not None,
@@ -293,6 +323,8 @@ class Spider(Spider):
             "last_error": self._last_error,
             "verification": dict(self._verification),
             "login_qr": dict(self._login_qr_status),
+            "filter_ads": self._ad_enabled,
+            "ad_filter": dict(self._ad_status),
         }
 
     def _login_qr_bitmap(self, url):
@@ -481,6 +513,8 @@ class Spider(Spider):
         if not isinstance(param, dict):
             return [403, "text/plain; charset=utf-8", "请从电视上的观影登录设置打开地址"]
         action = param.get("gy", "login")
+        if action == "m3u8":
+            return self._serve_manifest(str(param.get("id") or ""))
         if action == "status":
             return [200, "application/json; charset=utf-8", json.dumps(self._login_status(), ensure_ascii=False)]
         if action == "save":
@@ -503,7 +537,9 @@ class Spider(Spider):
                         self._pair_failures = 0
                     return [403, "application/json", json.dumps({"ok": False, "message": "请填写电视登录窗口显示的六位配对码"}, ensure_ascii=False)]
                 self._pair_failures = 0
-                if values.get("operation") == "clear":
+                if values.get("operation") == "ad_filter":
+                    message = self._save_ad_setting(values.get("filter_ads") == "on")
+                elif values.get("operation") == "clear":
                     message = self._clear_credentials()
                 else:
                     message = self._save_credentials(values.get("username", ""), values.get("password", ""), values.get("cookie", ""))
@@ -527,12 +563,16 @@ class Spider(Spider):
 <label>用户名<input name="username" autocomplete="username"></label>
 <label>密码<input name="password" type="password" autocomplete="current-password"></label>
 <label>Cookie<textarea name="cookie" rows="5" autocomplete="off" placeholder="账号密码与 Cookie 二选一"></textarea></label>
-<button type="submit">保存到电视</button><button type="button" id="clear">清除电视上的登录信息</button></form><p id="message" role="status"></p>
+<button type="submit">保存到电视</button><button type="button" id="clear">清除电视上的登录信息</button>
+<label><input style="width:auto" type="checkbox" name="filter_ads" __AD_CHECKED__>过滤已识别的插播广告</label>
+<p>仅过滤确认过的独立广告分片，不确定的内容保留。重新打开剧集后生效。</p>
+<button type="button" id="ad-filter">保存广告过滤设置</button></form><p id="message" role="status"></p>
 <details id="storage"><summary>检查本机保存状态</summary><pre id="storage-result" style="white-space:pre-wrap;word-break:break-all"></pre></details>
 <script>var form=document.getElementById('login'),message=document.getElementById('message');
-function send(operation){var data=new URLSearchParams(new FormData(form));data.set('operation',operation);var url=new URL(location.href);url.searchParams.set('gy','save');message.textContent='正在保存';return fetch(url.toString(),{method:'POST',body:data,cache:'no-store',credentials:'omit'}).then(function(r){return r.json()}).then(function(result){message.textContent=result.message;if(result.ok)form.reset()}).catch(function(){message.textContent='无法连接电视，请确认观影已打开并重新打开本页'})}
+function send(operation){var data=new URLSearchParams(new FormData(form));data.set('operation',operation);var url=new URL(location.href);url.searchParams.set('gy','save');message.textContent='正在保存';return fetch(url.toString(),{method:'POST',body:data,cache:'no-store',credentials:'omit'}).then(function(r){return r.json()}).then(function(result){message.textContent=result.message;if(result.ok&&operation!=='ad_filter')form.reset()}).catch(function(){message.textContent='无法连接电视，请确认观影已打开并重新打开本页'})}
 form.onsubmit=function(event){event.preventDefault();send('save')};document.getElementById('clear').onclick=function(){if(confirm('清除这台电视上保存的观影登录信息？'))send('clear')};
-document.getElementById('storage').ontoggle=function(){if(!this.open)return;var output=document.getElementById('storage-result'),url=new URL(location.href);url.searchParams.set('gy','status');url.searchParams.set('_ts',Date.now());output.textContent='正在检查电视';fetch(url.toString(),{cache:'no-store',credentials:'omit'}).then(function(r){return r.json()}).then(function(s){output.textContent='保存位置：'+s.storage_path+String.fromCharCode(10)+'文件存在：'+(s.file_exists?'是':'否')+String.fromCharCode(10)+'文件可读：'+(s.file_readable?'是':'否')+String.fromCharCode(10)+'已保存 Cookie：'+(s.saved_cookie?'是':'否')+String.fromCharCode(10)+'已保存账号密码：'+(s.saved_account?'是':'否')+String.fromCharCode(10)+'登录信息已加载：'+(s.credentials_loaded?'是':'否')+String.fromCharCode(10)+'连接状态：'+(s.last_error||(s.session_ready?'已初始化':'尚未完成连接'))+String.fromCharCode(10)+'验证进度：'+JSON.stringify(s.verification)}).catch(function(){output.textContent='读取失败，请确认观影已打开'})};</script></html>"""
+document.getElementById('ad-filter').onclick=function(){send('ad_filter')};
+document.getElementById('storage').ontoggle=function(){if(!this.open)return;var output=document.getElementById('storage-result'),url=new URL(location.href);url.searchParams.set('gy','status');url.searchParams.set('_ts',Date.now());output.textContent='正在检查电视';fetch(url.toString(),{cache:'no-store',credentials:'omit'}).then(function(r){return r.json()}).then(function(s){output.textContent='保存位置：'+s.storage_path+String.fromCharCode(10)+'文件存在：'+(s.file_exists?'是':'否')+String.fromCharCode(10)+'文件可读：'+(s.file_readable?'是':'否')+String.fromCharCode(10)+'已保存 Cookie：'+(s.saved_cookie?'是':'否')+String.fromCharCode(10)+'已保存账号密码：'+(s.saved_account?'是':'否')+String.fromCharCode(10)+'登录信息已加载：'+(s.credentials_loaded?'是':'否')+String.fromCharCode(10)+'连接状态：'+(s.last_error||(s.session_ready?'已初始化':'尚未完成连接'))+String.fromCharCode(10)+'验证进度：'+JSON.stringify(s.verification)+String.fromCharCode(10)+'广告过滤：'+(s.filter_ads?'开启':'关闭')+String.fromCharCode(10)+JSON.stringify(s.ad_filter)}).catch(function(){output.textContent='读取失败，请确认观影已打开'})};</script></html>""".replace("__AD_CHECKED__", "checked" if self._ad_enabled else "")
 
     def destroy(self):
         try:
@@ -1221,9 +1261,204 @@ document.getElementById('storage').ontoggle=function(){if(!this.open)return;var 
         dr = payload.get("dir", "tv")
         url = self._fetch_play_url(line_i, ep_idx, vid, dr)
         if url and url.startswith("http"):
+            referer = self.host + f"/{dr}/{vid}"
+            url = self._prepare_ad_playback(url, referer)
             return {"parse": 0, "jx": 0, "url": url,
-                    "header": {"User-Agent": self.ua, "Referer": self.host + f"/{dr}/{vid}"}}
+                    "header": {"User-Agent": self.ua, "Referer": referer}}
         return {"parse": 0, "jx": 0, "url": "", "msg": "西瓜线路解析失败"}
+
+    def _filter_ad_playlist(self, text):
+        """Only the complete, repeated two-block signature verified on the site.
+
+        Do not copy the site's broad rule which removes arbitrary short blocks.
+        Encryption / implicit byte offsets / live updates need their original
+        sequence state, so leave those playlists intact. No media is decoded.
+        """
+        status = {"state": "unchanged", "removed_segments": 0, "removed_seconds": 0}
+        if not self._ad_enabled:
+            status["state"] = "disabled"
+            return text, status
+        lines = text.splitlines()
+        stripped = [line.strip() for line in lines]
+        unsafe = ("#EXT-X-KEY:", "#EXT-X-MAP:", "#EXT-X-BYTERANGE:",
+                  "#EXT-X-PART", "#EXT-X-SKIP:", "#EXT-X-DEFINE:",
+                  "#EXT-X-DATERANGE:", "#EXT-X-GAP")
+        if ("#EXT-X-ENDLIST" not in stripped or
+                any(line.startswith(unsafe) for line in stripped)):
+            status["state"] = "unsupported_kept"
+            return text, status
+        groups = [[]]
+        for line in lines:
+            if line.strip() == "#EXT-X-DISCONTINUITY":
+                groups.append([])
+            groups[-1].append(line)
+        signatures, offsets, total = [], [], 0
+        try:
+            for group in groups:
+                values = tuple(int(round(float(line.strip().split(":", 1)[1].split(",")[0]) * 1000000))
+                               for line in group if line.strip().startswith("#EXTINF:"))
+                uris = [line for line in group if line.strip() and not line.strip().startswith("#")]
+                if len(values) != len(uris) or any(value <= 0 for value in values):
+                    return text, dict(status, state="malformed_kept")
+                signatures.append(values)
+                offsets.append(total)
+                total += sum(values)
+        except (ValueError, OverflowError):
+            return text, dict(status, state="malformed_kept")
+        # Full durations, not just the first two EXTINF values. Both blocks
+        # must recur together, well apart, with normal programme on both sides.
+        pair = ((6880000, 3440000, 2760000), (5760000, 920000))
+        matches = [i for i in range(1, len(groups) - 1)
+                   if signatures[i] == pair[0] and signatures[i + 1] == pair[1]
+                   and offsets[i] >= 60000000
+                   and total - offsets[i] - 19760000 >= 60000000]
+        if (not 2 <= len(matches) <= 6 or
+                any(offsets[b] - offsets[a] < 120000000 for a, b in zip(matches, matches[1:])) or
+                len(matches) * 19760000 > min(120000000, total * 0.05)):
+            return text, status
+        removed = set(j for i in matches for j in (i, i + 1))
+        for i in removed:
+            for line in groups[i]:
+                marker = line.strip()
+                if marker.startswith("#") and not (marker == "#EXT-X-DISCONTINUITY" or
+                        marker.startswith(("#EXTINF:", "#EXT-X-PROGRAM-DATE-TIME:"))):
+                    return text, dict(status, state="unsupported_kept")
+        result = []
+        for i, group in enumerate(groups):
+            if i not in removed:
+                result.extend(group)
+        # ENDLIST can be in a final removed group in other formats; the guards
+        # above prohibit that, and this also makes the invariant explicit.
+        if not any(line.strip() == "#EXT-X-ENDLIST" for line in result):
+            return text, dict(status, state="malformed_kept")
+        status.update({"state": "filtered", "removed_segments": len(matches) * 5,
+                       "removed_seconds": round(len(matches) * 19.76, 3),
+                       "original_seconds": round(total / 1000000.0, 3),
+                       "result_seconds": round((total - len(matches) * 19760000) / 1000000.0, 3)})
+        return "\n".join(result) + "\n", status
+
+    def _manifest_url(self, token):
+        base = self.getProxyUrl(local=True)
+        if not base or not base.startswith("http"):
+            raise ValueError("本机代理不可用")
+        return base + ("&" if "?" in base else "?") + "siteKey=" + quote("观影_py") + "&gy=m3u8&id=" + token
+
+    def _register_manifest(self, url, referer, depth=0):
+        if depth > 4 or urlsplit(url).scheme not in ("http", "https"):
+            raise ValueError("不支持的播放清单")
+        with self._manifest_lock:
+            now = time.monotonic()
+            for key in list(self._manifests):
+                if now - self._manifests[key]["created"] > 21600:
+                    del self._manifests[key]
+            for token, entry in self._manifests.items():
+                if (entry["url"], entry["referer"], entry["depth"]) == (url, referer, depth):
+                    return token
+            while len(self._manifests) >= 32:
+                del self._manifests[next(iter(self._manifests))]
+            token = base64.urlsafe_b64encode(os.urandom(18)).decode().rstrip("=") + ".m3u8"
+            self._manifests[token] = {"url": url, "referer": referer, "depth": depth, "created": now}
+            return token
+
+    def _download_manifest(self, url, referer):
+        # A separate session: never send the site's account Cookie to a CDN.
+        with requests.Session() as media:
+            with media.get(url, headers={"User-Agent": self.ua, "Referer": referer},
+                           timeout=(4, 8), verify=False, stream=True) as response:
+                response.raise_for_status()
+                chunks, size = [], 0
+                deadline = time.monotonic() + 10
+                for chunk in response.iter_content(16384):
+                    size += len(chunk)
+                    if size > 1024 * 1024 or time.monotonic() > deadline:
+                        raise ValueError("播放清单过大或读取超时")
+                    chunks.append(chunk)
+                text = b"".join(chunks).decode("utf-8-sig")
+                if not text.lstrip().startswith("#EXTM3U"):
+                    raise ValueError("非播放清单")
+                return text, response.url
+
+    def _render_manifest(self, token):
+        with self._manifest_lock:
+            entry = self._manifests.get(token)
+            if entry is None:
+                raise ValueError("播放清单已失效，请重新打开剧集")
+            if entry.get("body") is not None:
+                self._ad_status = dict(entry.get("status", {}))
+                return entry["body"]
+        text, final_url = self._download_manifest(entry["url"], entry["referer"])
+        master = any(line.strip().startswith(("#EXT-X-STREAM-INF:", "#EXT-X-I-FRAME-STREAM-INF:", "#EXT-X-MEDIA:"))
+                     for line in text.splitlines())
+        if master:
+            status = {"state": "master_loaded"}
+            if "#EXT-X-DEFINE:" in text:
+                self._ad_status = {"state": "unsupported_kept"}
+                return text
+        else:
+            text, status = self._filter_ad_playlist(text)
+        def resource(uri, child=False):
+            absolute = urljoin(final_url, uri)
+            if child and urlsplit(absolute).scheme in ("http", "https"):
+                child_token = self._register_manifest(absolute, entry["referer"], entry["depth"] + 1)
+                return self._manifest_url(child_token)
+            return absolute
+        result = []
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                line = resource(stripped, master)
+            elif stripped.startswith("#"):
+                child = master and stripped.startswith(("#EXT-X-MEDIA:", "#EXT-X-I-FRAME-STREAM-INF:"))
+                line = re.sub(r'(?<![A-Z0-9-])URI="([^"]+)"',
+                              lambda match: 'URI="' + resource(match.group(1), child) + '"', line)
+            result.append(line)
+        body = "\n".join(result) + "\n"
+        with self._manifest_lock:
+            self._ad_status = status
+            # Cache immutable VOD only; a live manifest must be refreshed.
+            if master or "#EXT-X-ENDLIST" in text:
+                entry["body"] = body
+                entry["status"] = dict(status)
+            if sum(len(item.get("body", "")) for item in self._manifests.values()) > 4 * 1024 * 1024:
+                for item in self._manifests.values():
+                    if item is not entry:
+                        item.pop("body", None)
+        return body
+
+    def _serve_manifest(self, token):
+        try:
+            return [200, "application/vnd.apple.mpegurl", self._render_manifest(token)]
+        except Exception as exc:
+            self._ad_status = {"state": "manifest_error", "error": type(exc).__name__}
+            return [502, "text/plain; charset=utf-8", "播放清单读取失败，请重新打开剧集或关闭广告过滤后重试"]
+
+    def _prepare_ad_playback(self, url, referer):
+        if not self._ad_enabled:
+            self._ad_status = {"state": "disabled"}
+            return url
+        token = None
+        try:
+            token = self._register_manifest(url, referer)
+            proxy_url = self._manifest_url(token)
+            body = self._render_manifest(token)
+            # Most Xigua entries have one variant. Inspect it now so a network
+            # failure can still fall back to the complete original master.
+            for unused in range(4):
+                children = [line.strip() for line in body.splitlines()
+                            if line.strip() and not line.strip().startswith("#")]
+                if (self._ad_status.get("state") != "master_loaded" or
+                        len(children) != 1 or "#EXT-X-MEDIA:" in body or
+                        "#EXT-X-I-FRAME-STREAM-INF:" in body):
+                    break
+                child = parse_qs(urlsplit(children[0]).query).get("id", [""])[0]
+                body = self._render_manifest(child)
+            if self._ad_status.get("state") in ("unchanged", "unsupported_kept", "malformed_kept"):
+                return url
+            return proxy_url
+        except Exception as exc:
+            # Initial inspection failure must not take away a working stream.
+            self._ad_status = {"state": "original_fallback", "error": type(exc).__name__}
+            return url
 
     def _fetch_play_url(self, line_i, ep_idx, vid="", dr="tv"):
         if not line_i:

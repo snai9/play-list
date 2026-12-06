@@ -1,0 +1,1531 @@
+#!/usr/bin/python
+# -*- coding: utf-8 -*-
+"""
+观影。仅显示西瓜线路，登录信息保存在电视应用的私有目录。
+未配置登录时在电视弹窗输入，也可通过本机 9978 代理表单填写。
+"""
+import re, json, base64, requests, time
+import hmac
+import os
+import threading
+from urllib.parse import quote, urljoin, urlsplit, parse_qs
+from base.spider import Spider
+
+requests.packages.urllib3.disable_warnings(
+    requests.packages.urllib3.exceptions.InsecureRequestWarning
+)
+
+
+class Spider(Spider):
+    SKIP_KEYWORDS = ["网盘", "磁力", "下载", "云盘", "百度", "夸克", "迅雷"]
+    POW_CHECK_STRINGS = ["powSolve", '"refresh":1', '"code":419']
+    DEFAULT_LIMIT = 24
+    HOME_LIST_SIZE = 20
+    MIN_HOME_SIZE = 10
+    AUTH_ITEM = "guanying_login_settings"
+
+    # 内置已知域名（最新可用的放第一位）
+    BUILTIN_HOSTS = [
+        "https://www.xn--vcsx1ip8b8w4i.com",        # 黑客帝国（当前最新）
+        "https://www.xn--kivn76b41nnhi.com",         # 星际穿越
+        "https://www.xn--wcv59z.com",                # 教父
+        "https://www.xn--74qz10cqsltibh40akss.com",  # 肖申克的救赎
+        "https://www.xn--dpqv20e8ug6r8a.com",        # 阿甘正传
+        "https://www.xn--10vr61a3xc5x3b.com",        # 盗梦空间
+    ]
+
+    def getName(self):
+        return "观影"
+
+    def _detect_host(self, extra_hosts=None):
+        """
+        按顺序探测域名可用性，返回第一个能正常响应的域名。
+        extra_hosts 来自 ext.hosts，优先级高于内置列表。
+        """
+        candidates = []
+        if extra_hosts:
+            for h in extra_hosts:
+                h = h.rstrip("/")
+                if h and h not in candidates:
+                    candidates.append(h)
+        for h in self.BUILTIN_HOSTS:
+            if h not in candidates:
+                candidates.append(h)
+        for host in candidates:
+            try:
+                r = requests.get(
+                    host + "/tv",
+                    headers={"User-Agent": self.ua},
+                    timeout=8,
+                    verify=False,
+                    allow_redirects=True
+                )
+                if r.status_code == 200 and len(r.text) > 200:
+                    return host
+            except Exception:
+                continue
+        return self.BUILTIN_HOSTS[0]  # 全部失败时降级用第一个
+
+    def init(self, extend=""):
+        self.img = "https://s.tutu.pm/img"
+        self.ua = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/128.0.0.0 Safari/537.36"
+        )
+        self.classes = {"tv": "剧集", "mv": "电影", "zy": "综艺"}
+        self.username = ""
+        self.password = ""
+        self._login_ok = False
+        self._auth_lock = threading.RLock()
+        self._ui_refs = []
+        self._dialog_open = False
+        self._prompted = False
+        self._auth_message = ""
+        self._verification = {}
+        self._login_qr_status = {"state": "not_opened"}
+        self._form_token = base64.urlsafe_b64encode(os.urandom(24)).decode().rstrip("=")
+        self._pair_code = "%06d" % (int.from_bytes(os.urandom(4), "big") % 1000000)
+        self._pair_failures = 0
+        self._pair_blocked_until = 0
+        self._auth_path = self._private_auth_path()
+        self._ad_enabled = True
+        self._ad_status = {"state": "idle"}
+        self._manifest_lock = threading.RLock()
+        self._manifests = {}
+
+        self.session = requests.Session()
+        self.session.verify = False
+        self.session.headers.update({
+            "User-Agent": self.ua,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+        })
+
+        extra_hosts = []
+        raw_cookie = ""
+        if extend:
+            try:
+                cfg = extend if isinstance(extend, dict) else json.loads(extend)
+                self.username = cfg.get("username", "")
+                self.password = cfg.get("password", "")
+                raw_cookie = cfg.get("cookie", "")
+                self._ad_enabled = cfg.get("filter_ads", True) not in (False, 0, "false")
+                h = cfg.get("hosts", [])
+                if isinstance(h, str):
+                    extra_hosts = [x.strip().rstrip("/") for x in h.split(",") if x.strip()]
+                elif isinstance(h, list):
+                    extra_hosts = [x.strip().rstrip("/") for x in h if x.strip()]
+            except Exception:
+                raw_cookie = extend  # 兼容直接传 cookie 字符串的旧用法
+
+        self.host = (extra_hosts or self.BUILTIN_HOSTS)[0]
+        self._extra_hosts = extra_hosts
+        self._raw_cookie = raw_cookie
+        saved = self._read_auth()
+        if saved is not None:
+            self.username = str(saved.get("username") or "")
+            self.password = str(saved.get("password") or "")
+            self._raw_cookie = str(saved.get("cookie") or "")
+        self._session_ready = False
+        self._last_error = ""
+        self.session.headers.update({"Referer": self.host + "/"})
+        try:
+            with open(self._playback_settings_path(), "r", encoding="utf-8") as stream:
+                self._ad_enabled = json.load(stream).get("filter_ads", self._ad_enabled) is not False
+        except (OSError, ValueError, AttributeError):
+            pass
+        return True
+
+    def _playback_settings_path(self):
+        return os.path.join(os.path.dirname(self._auth_path), "playback.json") if self._auth_path else ""
+
+    def _save_ad_setting(self, enabled):
+        path = self._playback_settings_path()
+        if not path:
+            raise OSError("应用私有存储不可用")
+        with self._auth_lock:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            temporary = path + ".tmp"
+            try:
+                with open(temporary, "w", encoding="utf-8") as stream:
+                    json.dump({"filter_ads": bool(enabled)}, stream)
+                os.replace(temporary, path)
+            finally:
+                if os.path.exists(temporary):
+                    os.remove(temporary)
+            self._ad_enabled = bool(enabled)
+        return "广告过滤已" + ("开启" if enabled else "关闭") + "，请重新打开剧集生效"
+
+    def _ensure_session(self):
+        with self._auth_lock:
+            self._prepare_session()
+
+    def _prepare_session(self):
+        if self._session_ready:
+            return
+        if not self._has_auth():
+            self._last_error = "请先打开观影登录设置"
+            return
+        self.host = self._detect_host(self._extra_hosts)
+        self.session.headers.update({"Referer": self.host + "/"})
+        raw_cookie = self._raw_cookie
+
+        if self.username and self.password:
+            # ── 模式1：账号密码 ── 先 PoW，再登录
+            for trigger in [self.host + "/tv"]:
+                ok, html = self._do_pow_if_needed(trigger)
+                if ok and not self._needs_pow(html):
+                    break
+            if not ok:
+                self._last_error = self._verification.get("error") or "网站验证未通过"
+                return
+            self._login_ok = self._login()
+            if not self._login_ok:
+                self._last_error = "账号登录未成功，请检查登录设置"
+                return
+
+        elif raw_cookie:
+            # ── 模式2：Cookie 降级 ── 注入 cookie 后过 PoW
+            domain = self.host.replace("https://", "").replace("http://", "").rstrip("/")
+            for pair in raw_cookie.split(";"):
+                pair = pair.strip()
+                if "=" not in pair:
+                    continue
+                k, v = pair.split("=", 1)
+                k = k.strip()
+                # browser_pow 由程序自动获取，不手动注入
+                if k and k != "browser_pow":
+                    self.session.cookies.set(k, v.strip(), domain=domain, path="/")
+            for trigger in [self.host + "/tv"]:
+                ok, html = self._do_pow_if_needed(trigger)
+                if ok and not self._needs_pow(html):
+                    break
+            if not ok:
+                self._last_error = self._verification.get("error") or "网站验证未通过"
+                return
+
+        else:
+            # ── 模式3：无认证 ── 仅过 PoW，只能访问公开内容
+            for trigger in [self.host + "/tv"]:
+                ok, html = self._do_pow_if_needed(trigger)
+                if ok and not self._needs_pow(html):
+                    break
+
+        self._session_ready = True
+        self._persist_session_cookie()
+
+    def _private_auth_path(self):
+        try:
+            from java import jclass
+            app = jclass("com.chaquo.python.Python").getPlatform().getApplication()
+            return os.path.join(str(app.getFilesDir().getAbsolutePath()), "guanying", "login.json")
+        except Exception:
+            return ""
+
+    def _read_auth(self):
+        if not self._auth_path or not os.path.isfile(self._auth_path):
+            return None
+        try:
+            with open(self._auth_path, "r", encoding="utf-8") as stream:
+                data = json.load(stream)
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            self._auth_message = "本地登录信息读取失败，请重新保存"
+            return None
+
+    def _write_auth(self, data):
+        if not self._auth_path:
+            raise OSError("应用私有存储不可用")
+        folder = os.path.dirname(self._auth_path)
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        temporary = self._auth_path + ".tmp"
+        try:
+            with open(temporary, "w", encoding="utf-8") as stream:
+                os.chmod(temporary, 0o600)
+                json.dump(data, stream, ensure_ascii=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self._auth_path)
+        finally:
+            if os.path.exists(temporary):
+                os.remove(temporary)
+
+    def _has_auth(self):
+        return bool(self._raw_cookie or (self.username and self.password))
+
+    def _save_credentials(self, username, password, cookie):
+        username, password, cookie = str(username).strip(), str(password), str(cookie).strip()
+        if cookie:
+            if "=" not in cookie or any(c in cookie for c in "\r\n"):
+                raise ValueError("请粘贴完整 Cookie，格式为 名称=值; 名称=值")
+            data = {"username": "", "password": "", "cookie": cookie}
+        elif username and password:
+            data = {"username": username, "password": password, "cookie": ""}
+        else:
+            raise ValueError("请填写账号和密码，或者填写 Cookie")
+        with self._auth_lock:
+            self._write_auth(data)
+            self.username, self.password, self._raw_cookie = data["username"], data["password"], data["cookie"]
+            self.session.cookies.clear()
+            self._session_ready = False
+            self._login_ok = False
+            self._last_error = ""
+        return "已保存到本机，请返回首页或重新进入观影验证登录"
+
+    def _clear_credentials(self):
+        with self._auth_lock:
+            self._write_auth({"username": "", "password": "", "cookie": ""})
+            self.username = self.password = self._raw_cookie = ""
+            self.session.cookies.clear()
+            self._session_ready = False
+            self._login_ok = False
+        return "本机登录信息已清除"
+
+    def _persist_session_cookie(self):
+        if not self._auth_path or not self._has_auth():
+            return
+        cookie = "; ".join(c.name + "=" + c.value for c in self.session.cookies)
+        if not cookie:
+            return
+        try:
+            data = {"username": self.username, "password": self.password, "cookie": cookie}
+            if self._read_auth() != data:
+                self._write_auth(data)
+        except OSError:
+            self._auth_message = "登录已加载，但本地保存失败"
+
+    def _login_url(self):
+        try:
+            base = self.getProxyUrl(local=False)
+            if not base or not base.startswith("http"):
+                return ""
+            return base + ("&" if "?" in base else "?") + "siteKey=" + quote("观影_py") + "&gy=login"
+        except Exception:
+            return ""
+
+    def _login_status(self):
+        """Read-only diagnostics. Never return credentials, pair codes or session IDs."""
+        saved = self._read_auth()
+        cookie = str((saved or {}).get("cookie") or "")
+        names = {part.strip().split("=", 1)[0] for part in cookie.split(";") if "=" in part}
+        return {
+            "version": "20261206-ad-filter-1",
+            "storage_path": self._auth_path,
+            "file_exists": bool(self._auth_path and os.path.isfile(self._auth_path)),
+            "file_readable": saved is not None,
+            "saved_account": bool((saved or {}).get("username") and (saved or {}).get("password")),
+            "saved_cookie": bool(cookie),
+            "saved_cookie_fields": {key: key in names for key in ("PHPSESSID", "app_auth", "browser_verified", "browser_pow")},
+            "credentials_loaded": self._has_auth(),
+            "session_ready": self._session_ready,
+            "host": self.host,
+            "last_error": self._last_error,
+            "verification": dict(self._verification),
+            "login_qr": dict(self._login_qr_status),
+            "filter_ads": self._ad_enabled,
+            "ad_filter": dict(self._ad_status),
+        }
+
+    def _login_qr_bitmap(self, url):
+        # Reuse the client's local encoder; the payload is only the LAN settings URL.
+        try:
+            from java import jclass
+            backend = "client_helper"
+            try:
+                bitmap = jclass("com.fongmi.android.tv.utils.QRCode").getBitmap(url, 200, 4)
+            except Exception:
+                bitmap = None
+            if bitmap is None:
+                backend = "zxing"
+                writer = jclass("com.google.zxing.MultiFormatWriter")()
+                matrix = writer.encode(url, jclass("com.google.zxing.BarcodeFormat").QR_CODE, 1, 1)
+                width, height = matrix.getWidth(), matrix.getHeight()
+                pixels = [-16777216 if matrix.get(x, y) else -1 for y in range(height) for x in range(width)]
+                bitmap = jclass("android.graphics.Bitmap").createBitmap(width, height, jclass("android.graphics.Bitmap$Config").ARGB_8888)
+                bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+            if bitmap is not None and bitmap.getWidth() > 0:
+                self._login_qr_status = {"state": "ready", "backend": backend, "width": bitmap.getWidth(), "height": bitmap.getHeight()}
+                return bitmap
+            self._login_qr_status = {"state": "unavailable"}
+        except Exception as exc:
+            self._login_qr_status = {"state": "unavailable", "error": type(exc).__name__}
+        return None
+
+    def _needs_login(self, text, url=""):
+        return ("请先登录" in text or "未登录，访问受限" in text or
+                "/user/login" in url or "HTML('nologin')" in text or
+                'HTML("nologin")' in text)
+
+    def _settings_item(self):
+        return {
+            "vod_id": self.AUTH_ITEM, "vod_name": "观影登录设置", "vod_pic": "",
+            "vod_remarks": self._auth_message or ("已配置，可修改或清除" if self._has_auth() else "填写账号密码或 Cookie")
+        }
+
+    def _activity(self):
+        from java import jclass
+        try:
+            activity = jclass("com.fongmi.android.tv.App").activity()
+            if activity:
+                return activity
+        except Exception:
+            pass
+        thread = jclass("android.app.ActivityThread").currentActivityThread()
+        field = thread.getClass().getDeclaredField("mActivities")
+        field.setAccessible(True)
+        for record in field.get(thread).values().toArray():
+            paused = record.getClass().getDeclaredField("paused")
+            paused.setAccessible(True)
+            if paused.getBoolean(record):
+                continue
+            field = record.getClass().getDeclaredField("activity")
+            field.setAccessible(True)
+            return field.get(record)
+        return None
+
+    def _show_login_dialog(self):
+        if self._dialog_open:
+            return True
+        try:
+            from java import jclass, dynamic_proxy
+            activity = self._activity()
+            if activity is None:
+                return False
+            owner = self
+            run_base = dynamic_proxy(jclass("java.lang.Runnable"))
+            click_base = dynamic_proxy(jclass("android.view.View$OnClickListener"))
+            dismiss_base = dynamic_proxy(jclass("android.content.DialogInterface$OnDismissListener"))
+
+            class Click(click_base):
+                def onClick(self, view):
+                    self.callback()
+
+            class Dismiss(dismiss_base):
+                def onDismiss(self, dialog):
+                    owner._dialog_open = False
+                    owner._ui_refs = []
+
+            class Show(run_base):
+                def run(self):
+                    try:
+                        layout = jclass("android.widget.LinearLayout")(activity)
+                        layout.setOrientation(1)
+                        density = activity.getResources().getDisplayMetrics().density
+                        padding = int(18 * density)
+                        layout.setPadding(padding, padding, padding, padding)
+                        tip = jclass("android.widget.TextView")(activity)
+                        tip.setText("手机扫码后填写账号密码或 Cookie，保存后返回并重新进入观影。也可在下方用遥控器填写。")
+                        layout.addView(tip)
+                        url = owner._login_url()
+                        if url:
+                            pairing = jclass("android.widget.LinearLayout")(activity)
+                            pairing.setOrientation(0)
+                            pairing.setGravity(17)
+                            bitmap = owner._login_qr_bitmap(url)
+                            if bitmap is not None:
+                                qr = jclass("android.widget.ImageView")(activity)
+                                qr.setImageBitmap(bitmap)
+                                qr.getDrawable().setFilterBitmap(False)
+                                qr.setContentDescription("观影手机登录设置二维码")
+                                qr.setFocusable(False)
+                                size = int(200 * density)
+                                pairing.addView(qr, jclass("android.widget.LinearLayout$LayoutParams")(size, size))
+                                owner._ui_refs.extend([qr, bitmap])
+                            address = jclass("android.widget.TextView")(activity)
+                            address.setPadding(padding, 0, 0, 0)
+                            address_text = "手机扫码设置\n手机与电视连接同一 Wi-Fi\n\n配对码 " + owner._pair_code
+                            if bitmap is None:
+                                address_text = "配对码 " + owner._pair_code + "\n填写地址\n" + url
+                            address.setText(address_text)
+                            address.setTextIsSelectable(True)
+                            address.setTextSize(18.0)
+                            pairing.addView(address, jclass("android.widget.LinearLayout$LayoutParams")(0, -2, 1.0))
+                            layout.addView(pairing)
+                        inputs = []
+                        for hint, kind in [("用户名", 1), ("密码", 129), ("Cookie（可选，与账号密码二选一）", 131201)]:
+                            edit = jclass("android.widget.EditText")(activity)
+                            edit.setHint(hint)
+                            edit.setInputType(kind)
+                            edit.setSingleLine(kind != 131201)
+                            layout.addView(edit)
+                            inputs.append(edit)
+                        inputs[0].setText(owner.username)
+                        builder = jclass("android.app.AlertDialog$Builder")(activity)
+                        builder.setTitle("观影登录设置")
+                        scroll = jclass("android.widget.ScrollView")(activity)
+                        scroll.addView(layout)
+                        builder.setView(scroll)
+                        builder.setPositiveButton("保存", None)
+                        builder.setNegativeButton("取消", None)
+                        builder.setNeutralButton("清除登录", None)
+                        dialog = builder.create()
+                        dismissed = Dismiss()
+                        dialog.setOnDismissListener(dismissed)
+                        dialog.show()
+                        if url and bitmap is not None:
+                            owner._login_qr_status["state"] = "displayed"
+
+                        def save():
+                            try:
+                                owner._auth_message = owner._save_credentials(*(str(edit.getText()) for edit in inputs))
+                                tip.setText(owner._auth_message)
+                                dialog.dismiss()
+                                jclass("android.widget.Toast").makeText(activity, owner._auth_message, 1).show()
+                            except (ValueError, OSError) as exc:
+                                tip.setText(str(exc) if isinstance(exc, ValueError) else "保存失败，请检查应用存储")
+
+                        def clear():
+                            try:
+                                owner._auth_message = owner._clear_credentials()
+                                for edit in inputs:
+                                    edit.setText("")
+                                tip.setText(owner._auth_message)
+                            except OSError:
+                                tip.setText("清除失败，请检查应用存储")
+
+                        saved, cleared = Click(), Click()
+                        saved.callback, cleared.callback = save, clear
+                        dialog.getButton(-1).setOnClickListener(saved)
+                        dialog.getButton(-3).setOnClickListener(cleared)
+                        owner._ui_refs.extend([dialog, dismissed, saved, cleared, layout, scroll] + inputs)
+                    except Exception:
+                        owner._dialog_open = False
+                        owner._auth_message = "弹窗未能打开，请使用电脑登录页面"
+
+            runnable = Show()
+            self._dialog_open = True
+            self._ui_refs.append(runnable)
+            activity.runOnUiThread(runnable)
+            return True
+        except Exception:
+            self._dialog_open = False
+            return False
+
+    def localProxy(self, param):
+        if isinstance(param, str):
+            try:
+                param = json.loads(param)
+            except ValueError:
+                param = {}
+        # OK影视2.5不能将Python字典响应头转为Java的Map<String, String>。
+        # 使用三项代理协议；页面不回显凭据，保存只接受POST表单。
+        if not isinstance(param, dict):
+            return [403, "text/plain; charset=utf-8", "请从电视上的观影登录设置打开地址"]
+        action = param.get("gy", "login")
+        if action == "m3u8":
+            return self._serve_manifest(str(param.get("id") or ""))
+        if action == "status":
+            return [200, "application/json; charset=utf-8", json.dumps(self._login_status(), ensure_ascii=False)]
+        if action == "save":
+            try:
+                content_type = str(param.get("content-type") or "").lower()
+                if not content_type.startswith(("application/x-www-form-urlencoded", "application/json")):
+                    raise ValueError("请使用表单提交")
+                values = param
+                if param.get("postData"):
+                    values = json.loads(param["postData"])
+                if time.monotonic() < self._pair_blocked_until:
+                    return [429, "application/json", json.dumps({"ok": False, "message": "配对码错误次数过多，请一分钟后重试"}, ensure_ascii=False)]
+                token_ok = hmac.compare_digest(str(param.get("token") or ""), self._form_token)
+                form_ok = hmac.compare_digest(str(values.get("form_token") or ""), self._form_token)
+                paired = hmac.compare_digest(str(values.get("pair_code") or ""), self._pair_code)
+                if not (paired or (token_ok and form_ok)):
+                    self._pair_failures += 1
+                    if self._pair_failures >= 5:
+                        self._pair_blocked_until = time.monotonic() + 60
+                        self._pair_failures = 0
+                    return [403, "application/json", json.dumps({"ok": False, "message": "请填写电视登录窗口显示的六位配对码"}, ensure_ascii=False)]
+                self._pair_failures = 0
+                if values.get("operation") == "ad_filter":
+                    message = self._save_ad_setting(values.get("filter_ads") == "on")
+                elif values.get("operation") == "clear":
+                    message = self._clear_credentials()
+                else:
+                    message = self._save_credentials(values.get("username", ""), values.get("password", ""), values.get("cookie", ""))
+                self._auth_message = message
+                body = {"ok": True, "message": message}
+                status = 200
+            except (ValueError, TypeError):
+                body, status = {"ok": False, "message": "请填写账号密码或完整 Cookie，并重新打开页面提交"}, 400
+            except OSError:
+                body, status = {"ok": False, "message": "本机保存失败，请检查应用存储"}, 500
+            return [status, "application/json; charset=utf-8", json.dumps(body, ensure_ascii=False)]
+        return [200, "text/html; charset=utf-8", self._login_html()]
+
+    def _login_html(self):
+        return """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="referrer" content="no-referrer"><meta http-equiv="Cache-Control" content="no-store">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>观影登录设置</title><style>body{font:18px sans-serif;max-width:560px;margin:40px auto;padding:20px;background:#f6f7f9}input,textarea,button{box-sizing:border-box;width:100%;font:inherit;padding:12px;margin:8px 0}label{display:block;margin-top:12px}button{cursor:pointer}#message{white-space:pre-wrap}</style>
+<h1>观影登录设置</h1><p>填写账号和密码，或者只填写 Cookie。信息保存在这台电视的应用私有目录。</p>
+<form id="login"><label>电视配对码<input name="pair_code" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="电视登录窗口中的六位数字" required></label>
+<label>用户名<input name="username" autocomplete="username"></label>
+<label>密码<input name="password" type="password" autocomplete="current-password"></label>
+<label>Cookie<textarea name="cookie" rows="5" autocomplete="off" placeholder="账号密码与 Cookie 二选一"></textarea></label>
+<button type="submit">保存到电视</button><button type="button" id="clear">清除电视上的登录信息</button>
+<label><input style="width:auto" type="checkbox" name="filter_ads" __AD_CHECKED__>过滤已识别的插播广告</label>
+<p>仅过滤确认过的独立广告分片，不确定的内容保留。重新打开剧集后生效。</p>
+<button type="button" id="ad-filter">保存广告过滤设置</button></form><p id="message" role="status"></p>
+<details id="storage"><summary>检查本机保存状态</summary><pre id="storage-result" style="white-space:pre-wrap;word-break:break-all"></pre></details>
+<script>var form=document.getElementById('login'),message=document.getElementById('message');
+function send(operation){var data=new URLSearchParams(new FormData(form));data.set('operation',operation);var url=new URL(location.href);url.searchParams.set('gy','save');message.textContent='正在保存';return fetch(url.toString(),{method:'POST',body:data,cache:'no-store',credentials:'omit'}).then(function(r){return r.json()}).then(function(result){message.textContent=result.message;if(result.ok&&operation!=='ad_filter')form.reset()}).catch(function(){message.textContent='无法连接电视，请确认观影已打开并重新打开本页'})}
+form.onsubmit=function(event){event.preventDefault();send('save')};document.getElementById('clear').onclick=function(){if(confirm('清除这台电视上保存的观影登录信息？'))send('clear')};
+document.getElementById('ad-filter').onclick=function(){send('ad_filter')};
+document.getElementById('storage').ontoggle=function(){if(!this.open)return;var output=document.getElementById('storage-result'),url=new URL(location.href);url.searchParams.set('gy','status');url.searchParams.set('_ts',Date.now());output.textContent='正在检查电视';fetch(url.toString(),{cache:'no-store',credentials:'omit'}).then(function(r){return r.json()}).then(function(s){output.textContent='保存位置：'+s.storage_path+String.fromCharCode(10)+'文件存在：'+(s.file_exists?'是':'否')+String.fromCharCode(10)+'文件可读：'+(s.file_readable?'是':'否')+String.fromCharCode(10)+'已保存 Cookie：'+(s.saved_cookie?'是':'否')+String.fromCharCode(10)+'已保存账号密码：'+(s.saved_account?'是':'否')+String.fromCharCode(10)+'登录信息已加载：'+(s.credentials_loaded?'是':'否')+String.fromCharCode(10)+'连接状态：'+(s.last_error||(s.session_ready?'已初始化':'尚未完成连接'))+String.fromCharCode(10)+'验证进度：'+JSON.stringify(s.verification)+String.fromCharCode(10)+'广告过滤：'+(s.filter_ads?'开启':'关闭')+String.fromCharCode(10)+JSON.stringify(s.ad_filter)}).catch(function(){output.textContent='读取失败，请确认观影已打开'})};</script></html>""".replace("__AD_CHECKED__", "checked" if self._ad_enabled else "")
+
+    def destroy(self):
+        try:
+            self.session.close()
+        except Exception:
+            pass
+
+    def _login(self):
+        if not self.username or not self.password:
+            return False
+        try:
+            domain = self.host.replace("https://", "").replace("http://", "").rstrip("/")
+            for name in ["app_auth", "PHPSESSID"]:
+                try:
+                    self.session.cookies.clear(domain=domain, path="/", name=name)
+                except Exception:
+                    pass
+
+            login_url = self.host + "/user/login"
+            r = self.session.post(
+                login_url,
+                data={
+                    "username": self.username,
+                    "password": self.password,
+                    "dosubmit": "1",
+                    "siteid": "1",
+                    "cookietime": "10506240",
+                    "code": "",
+                },
+                headers={
+                    "Referer": login_url,
+                    "Origin": self.host,
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Accept": "*/*",
+                    "sec-fetch-dest": "empty",
+                    "sec-fetch-mode": "cors",
+                    "sec-fetch-site": "same-origin",
+                },
+                timeout=20
+            )
+            if "app_auth" in r.cookies:
+                return True
+            if self.session.cookies.get("app_auth"):
+                return True
+            try:
+                d = r.json()
+                if d.get("success") or d.get("code") == 200 or d.get("status") == "ok":
+                    return True
+            except Exception:
+                pass
+            return False
+        except Exception:
+            return False
+
+    def _needs_pow(self, html):
+        return any(s in html for s in self.POW_CHECK_STRINGS)
+
+    def _solve_pow(self, n, x, t, max_seconds=20.0):
+        """Use Android's BigInteger in bounded chunks, with a Python fallback."""
+        if not isinstance(t, int) or not 0 <= t <= 250000:
+            raise ValueError("Unsupported verification work factor")
+        if n <= 1 or n.bit_length() > 8192 or x < 0 or x.bit_length() > 8192:
+            raise ValueError("Unsupported verification integer size")
+        deadline = time.monotonic() + max_seconds
+        value = x % n
+        chunk = 256
+        native = None
+        try:
+            from java import jclass
+            native = jclass("java.math.BigInteger")
+            modulus, current = native(str(n)), native(str(value))
+            exponent = native("1").shiftLeft(chunk)
+        except Exception:
+            native = None
+        self._verification.update(backend="android_big_integer" if native else "python",
+                                  completed=0, total=t, calculation_budget_seconds=max_seconds)
+        for completed in range(0, t, chunk):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Verification calculation budget exceeded")
+            count = min(chunk, t - completed)
+            if native:
+                try:
+                    current = current.modPow(exponent if count == chunk else native("1").shiftLeft(count), modulus)
+                except Exception:
+                    value = int(str(current.toString()))
+                    native = None
+                    self._verification["backend"] = "python_fallback"
+            if not native:
+                value = pow(value, 1 << count, n)
+            self._verification["completed"] = completed + count
+            # Yield between bounded chunks so UI callbacks can acquire the GIL.
+            time.sleep(0)
+        return int(str(current.toString())) if native else value
+
+    def _do_pow_if_needed(self, trigger_url, max_retry=1):
+        started = time.monotonic()
+        status = {"stage": "request_page", "error": ""}
+        self._verification = status
+        for attempt in range(max_retry):
+            try:
+                hdrs = {
+                    "Referer": self.host + "/",
+                    "User-Agent": self.ua,
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                }
+                r = self.session.get(trigger_url, headers=hdrs, timeout=20)
+                r.encoding = r.apparent_encoding or "utf-8"
+                html = r.text
+                status["http_status"] = r.status_code
+                if r.status_code != 200:
+                    status["error"] = "验证页面 HTTP " + str(r.status_code)
+                    return False, ""
+                if not self._needs_pow(html):
+                    status["stage"] = "page_ready"
+                    return True, html
+                status["stage"] = "request_challenge"
+                d = self.session.get(
+                    self.host + "/res/pow",
+                    headers={"Referer": trigger_url},
+                    timeout=10
+                ).json()
+                if "N" not in d:
+                    status["error"] = "网站未返回完整验证题目"
+                    continue
+                n = int(d["N"], 16)
+                x = int(d["x"], 16)
+                t = int(d["t"])
+                status.update(stage="calculating", work_factor=t, modulus_bits=n.bit_length())
+                calculated = time.monotonic()
+                y = self._solve_pow(n, x, t)
+                status["calculation_ms"] = int((time.monotonic() - calculated) * 1000)
+                status["stage"] = "submit_answer"
+                resp = self.session.post(
+                    self.host + "/res/pow",
+                    data={"y": format(y, "x")},
+                    headers={"Referer": trigger_url},
+                    timeout=15
+                ).json()
+                if resp.get("success"):
+                    status["stage"] = "check_page"
+                    r = self.session.get(trigger_url, headers=hdrs, timeout=8)
+                    r.encoding = r.apparent_encoding or "utf-8"
+                    ok = r.status_code == 200 and not self._needs_pow(r.text)
+                    status["stage"] = "verified" if ok else "check_failed"
+                    if not ok:
+                        status["error"] = "验证提交后网站仍要求验证"
+                    return ok, r.text
+                status["error"] = "网站未接受验证答案"
+            except requests.Timeout:
+                status["error"] = "网站验证请求超时"
+            except TimeoutError:
+                status["error"] = "电视验证计算超过20秒"
+            except requests.RequestException:
+                status["error"] = "网站验证连接失败"
+            except Exception as exc:
+                status["error"] = "网站验证异常 " + type(exc).__name__
+            finally:
+                status["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+        return False, ""
+
+    def _get(self, u, ref=""):
+        try:
+            self._ensure_session()
+            if not self._session_ready:
+                return ""
+            url = self.host + u if u.startswith("/") else u
+            hdrs = {
+                "Referer": ref or self.host + "/",
+                "User-Agent": self.ua,
+                "Accept": "*/*",
+                "X-Requested-With": "XMLHttpRequest"
+            }
+            r = self.session.get(url, headers=hdrs, timeout=20)
+            r.encoding = r.apparent_encoding or "utf-8"
+
+            if self._needs_pow(r.text) or self._needs_login(r.text, r.url):
+                # 先过 PoW
+                self._do_pow_if_needed(self.host + "/tv")
+                # 账号密码模式才能自动重新登录；cookie 模式无法自动续期
+                if self.username and self.password:
+                    self._login_ok = self._login()
+                r = self.session.get(url, headers=hdrs, timeout=20)
+                r.encoding = r.apparent_encoding or "utf-8"
+
+            if r.status_code != 200:
+                self._last_error = "网站返回 HTTP " + str(r.status_code)
+                return ""
+            if self._needs_pow(r.text):
+                self._last_error = "网站验证未通过"
+                return ""
+            if self._needs_login(r.text, r.url):
+                self._last_error = "登录状态已失效"
+                self._show_login_dialog()
+                return ""
+            self._last_error = ""
+            with self._auth_lock:
+                self._persist_session_cookie()
+            return r.text
+        except requests.Timeout:
+            self._last_error = "连接网站超时"
+            return ""
+        except requests.RequestException:
+            self._last_error = "连接网站失败"
+            return ""
+        except Exception as exc:
+            self._last_error = "脚本异常 " + type(exc).__name__
+            return ""
+
+    def _json_get(self, u, ref=""):
+        try:
+            return json.loads(self._get(u, ref))
+        except (ValueError, TypeError):
+            if not self._last_error:
+                self._last_error = "网站未返回有效数据"
+            return {}
+
+    def _b64e(self, o):
+        s = o if isinstance(o, str) else json.dumps(
+            o, ensure_ascii=False, separators=(",", ":")
+        )
+        return base64.urlsafe_b64encode(s.encode()).decode().rstrip("=")
+
+    def _b64d(self, s):
+        try:
+            return json.loads(
+                base64.urlsafe_b64decode((s + "=" * (-len(s) % 4)).encode()).decode()
+            )
+        except Exception:
+            try:
+                return base64.urlsafe_b64decode(
+                    (s + "=" * (-len(s) % 4)).encode()
+                ).decode()
+            except Exception:
+                return s
+
+    def _obj(self, h, k):
+        if not h:
+            return None
+        p = "_obj." + k
+        i = h.find(p)
+        if i < 0:
+            return None
+        i = h.find("=", i)
+        if i < 0:
+            return None
+        i += 1
+        while i < len(h) and h[i].isspace():
+            i += 1
+        if i >= len(h) or h[i] not in "[{":
+            return None
+        q = h[i]
+        end = {"{": "}", "[": "]"}[q]
+        deep = 0
+        ins = False
+        esc = False
+        out = []
+        for c in h[i:]:
+            out.append(c)
+            if esc:
+                esc = False
+                continue
+            if c == "\\":
+                esc = True
+                continue
+            if c == '"':
+                ins = not ins
+                continue
+            if ins:
+                continue
+            if c == q:
+                deep += 1
+            elif c == end:
+                deep -= 1
+                if deep == 0:
+                    break
+        s = "".join(out).replace("\\/", "/").replace("\\'", "'")
+        # 中文引号替换为 Unicode 转义，避免 json.loads 报错
+        s = s.replace('\u201c', '\\u201c').replace('\u201d', '\\u201d')
+        try:
+            return json.loads(s)
+        except Exception:
+            s = re.sub(r",\s*([}\]])", r"\1", s)
+            try:
+                return json.loads(s)
+            except Exception:
+                return None
+
+    def _pic(self, d, i):
+        return f"{self.img}/{d}/{i}/256.webp" if d and i else ""
+
+    def _vod(self, name, i, d, remarks="", extra=None):
+        item = {
+            "title": name or "未知",
+            "id": str(i or ""),
+            "dir": str(d or ""),
+            "remarks": str(remarks or "")
+        }
+        if isinstance(extra, dict):
+            item.update(extra)
+        return {
+            "vod_id": self._b64e(item),
+            "vod_name": item["title"],
+            "vod_pic": self._pic(item["dir"], item["id"]),
+            "vod_remarks": item["remarks"]
+        }
+
+    def _list_from_api(self, tid, page=1, sort="uptime", genre="", region="", year="", lang="", quality="", status=""):
+        if not tid:
+            return []
+        if tid == "zy":
+            tid = "tv"
+            genre = genre or "真人秀_脱口秀"
+        params = {
+            "page": page,
+            "sort": str(sort).strip() if sort else "uptime",
+            "genre": str(genre).strip() if genre else "",
+            "region": str(region).strip() if region else "",
+            "year": str(year).strip() if year else "",
+            "lang": str(lang).strip() if lang else "",
+            "quality": str(quality).strip() if quality else "",
+            "status": str(status).strip() if status else "",
+        }
+        parts = [f"{k}={quote(str(v))}" for k, v in params.items() if v]
+        url = f"/res/{tid}?" + "&".join(parts)
+        d = self._json_get(url, self.host + f"/{tid}")
+        if not isinstance(d, dict):
+            return []
+        if "inlist" not in d:
+            if not self._last_error:
+                self._last_error = "网站未返回片单，可能需要重新验证或登录"
+            return []
+        inlist = d.get("inlist", {})
+        if not isinstance(inlist, dict):
+            return []
+        items = []
+        ts, ids, gs, ds, qs, ty = (
+            inlist.get("t", []), inlist.get("i", []), inlist.get("g", []),
+            inlist.get("d", []), inlist.get("q", []), inlist.get("ty", tid)
+        )
+        for n, name in enumerate(ts):
+            vid = str(ids[n]) if n < len(ids) else ""
+            remarks = str(gs[n]) if n < len(gs) else ""
+            score = str(ds[n]) if n < len(ds) and ds[n] else ""
+            tags = " ".join(qs[n]) if n < len(qs) and isinstance(qs[n], list) else ""
+            remark = " ".join(filter(None, [remarks, score, tags]))
+            items.append(self._vod(name, vid, ty, remark))
+        return items
+
+    def _suggest_items(self, tid=""):
+        arr = []
+        seen = set()
+        cats = [tid] if tid else ["tv", "mv", "zy"]
+        for cat in cats:
+            videos = self._list_from_api(cat, page=1, sort="uptime")
+            if not videos and self._last_error:
+                break
+            for v in videos:
+                key = v["vod_id"]
+                if key in seen:
+                    continue
+                seen.add(key)
+                arr.append(v)
+            if len(arr) >= self.HOME_LIST_SIZE:
+                break
+        if len(arr) < self.MIN_HOME_SIZE and not self._last_error:
+            for cat in ["tv", "mv"]:
+                if len(arr) >= self.HOME_LIST_SIZE:
+                    break
+                for v in self._list_from_api(cat, page=2, sort="uptime"):
+                    key = v["vod_id"]
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    arr.append(v)
+                    if len(arr) >= self.HOME_LIST_SIZE:
+                        break
+        return arr[:self.HOME_LIST_SIZE]
+
+    def _build_filters(self):
+        sort_opts = [
+            {"n": "最新更新", "v": "uptime"},
+            {"n": "评分最高", "v": "score"},
+            {"n": "最热", "v": "hot"}
+        ]
+        genre_opts = [
+            {"n": "全部", "v": ""}, {"n": "剧情", "v": "剧情"}, {"n": "喜剧", "v": "喜剧"},
+            {"n": "爱情", "v": "爱情"}, {"n": "动作", "v": "动作"}, {"n": "科幻", "v": "科幻"},
+            {"n": "古装", "v": "古装"}, {"n": "悬疑", "v": "悬疑"}, {"n": "惊悚", "v": "惊悚"},
+            {"n": "犯罪", "v": "犯罪"}, {"n": "奇幻", "v": "奇幻"}, {"n": "战争", "v": "战争"},
+            {"n": "历史", "v": "历史"}, {"n": "纪录", "v": "纪录"}
+        ]
+        region_opts = [
+            {"n": "全部", "v": ""}, {"n": "大陆", "v": "大陆"}, {"n": "香港", "v": "香港"},
+            {"n": "台湾", "v": "台湾"}, {"n": "日本", "v": "日本"}, {"n": "韩国", "v": "韩国"},
+            {"n": "美国", "v": "美国"}, {"n": "欧美", "v": "欧美"}, {"n": "英国", "v": "英国"},
+            {"n": "泰国", "v": "泰国"}, {"n": "其他", "v": "其他"}
+        ]
+        year_opts = [
+            {"n": "全部", "v": ""}, {"n": "2026", "v": "2026"}, {"n": "2025", "v": "2025"},
+            {"n": "2024", "v": "2024"}, {"n": "2023", "v": "2023"}, {"n": "2022", "v": "2022"},
+            {"n": "2021", "v": "2021"}, {"n": "2020", "v": "2020"}, {"n": "2019", "v": "2019"}
+        ]
+        status_opts = [
+            {"n": "全部", "v": ""}, {"n": "完结", "v": "完结"}, {"n": "连载", "v": "连载"}
+        ]
+        one = [
+            {"key": "sort", "name": "排序", "value": sort_opts},
+            {"key": "genre", "name": "类型", "value": genre_opts},
+            {"key": "region", "name": "地区", "value": region_opts},
+            {"key": "year", "name": "年份", "value": year_opts},
+            {"key": "status", "name": "状态", "value": status_opts},
+        ]
+        filters = {k: list(one) for k in self.classes}
+        filters["zy"] = [item if item["key"] != "genre" else {
+            "key": "genre", "name": "类型", "value": [
+                {"n": "全部综艺", "v": ""},
+                {"n": "真人秀", "v": "真人秀"},
+                {"n": "脱口秀", "v": "脱口秀"}
+            ]
+        } for item in one]
+        return filters
+
+    def homeContent(self, filter=False):
+        if not self._has_auth() and not self._prompted:
+            self._prompted = self._show_login_dialog()
+        return {
+            "class": [{"type_id": k, "type_name": v} for k, v in self.classes.items()],
+            "filters": self._build_filters()
+        }
+
+    def homeVideoContent(self):
+        if not self._has_auth():
+            return {"list": [self._settings_item()]}
+        self._last_error = ""
+        items = self._suggest_items("")
+        if not items and self._last_error:
+            items = [{
+                "vod_id": "guanying_connection_status",
+                "vod_name": "观影连接未完成",
+                "vod_pic": "",
+                "vod_remarks": self._last_error
+            }]
+        return {"list": [self._settings_item()] + items}
+
+    def categoryContent(self, tid, pg, filter, extend):
+        tid = str(tid).strip()
+        if tid not in self.classes:
+            return {"list": [], "page": 1, "pagecount": 1, "limit": 24, "total": 0}
+        page = int(pg) if str(pg).isdigit() else 1
+        params = {"sort": "uptime", "genre": "", "region": "", "year": "", "status": ""}
+        ext = {}
+        if isinstance(extend, dict):
+            ext = extend
+        elif isinstance(extend, str) and extend.strip():
+            try:
+                ext = json.loads(extend)
+            except Exception:
+                pass
+        for key in params:
+            value = ext.get(key, "")
+            if value:
+                params[key] = str(value).strip()
+        items = self._list_from_api(tid, page=page, **params)
+        pagecount = page if len(items) < self.DEFAULT_LIMIT else page + 1
+        return {
+            "list": items,
+            "page": page,
+            "pagecount": pagecount,
+            "limit": self.DEFAULT_LIMIT,
+            "total": pagecount * self.DEFAULT_LIMIT,
+            "filters": {}
+        }
+
+    def _parse_episodes(self, list_data):
+        eps = []
+        if not list_data:
+            return eps
+        for block in list_data:
+            if not isinstance(block, list) or len(block) < 2:
+                if isinstance(block, str):
+                    eps.append(block.strip())
+                continue
+            parts_raw, nums_raw = block[0], block[1]
+            if isinstance(parts_raw, list):
+                parts = [str(p).replace("\r", "").replace("\n", "").strip() for p in parts_raw if p is not None]
+                prefix = parts[0] if len(parts) >= 1 else ""
+                suffix = "".join(parts[1:]) if len(parts) >= 2 else ""
+            else:
+                prefix = str(parts_raw).replace("\r", "").replace("\n", "").strip()
+                suffix = ""
+            if isinstance(nums_raw, int):
+                eps.append(f"{prefix}{nums_raw}{suffix}")
+            elif isinstance(nums_raw, list):
+                if len(nums_raw) == 2 and isinstance(nums_raw[0], int) and isinstance(nums_raw[1], int) and nums_raw[1] > nums_raw[0]:
+                    for n in range(nums_raw[0], nums_raw[1] + 1):
+                        eps.append(f"{prefix}{n}{suffix}")
+                else:
+                    for n in nums_raw:
+                        if isinstance(n, (int, str)):
+                            eps.append(f"{prefix}{n}{suffix}")
+            else:
+                eps.append(f"{prefix}{nums_raw}{suffix}")
+        return eps
+
+    def _fetch_page_with_pow(self, url, headers, max_retries=3):
+        """
+        抓取播放页 HTML，自动处理 PoW。
+        优先用 session.get，遇到 PoW 再触发解题，最多重试 max_retries 次。
+        """
+        self._ensure_session()
+        for attempt in range(max_retries):
+            try:
+                r = self.session.get(url, headers=headers, timeout=20)
+                r.encoding = r.apparent_encoding or "utf-8"
+                html = r.text
+                if not self._needs_pow(html):
+                    return html
+                # 触发 PoW 解题
+                ok, pow_html = self._do_pow_if_needed(url)
+                if ok:
+                    # PoW 通过后再取一次页面
+                    r2 = self.session.get(url, headers=headers, timeout=20)
+                    r2.encoding = r2.apparent_encoding or "utf-8"
+                    html2 = r2.text
+                    if not self._needs_pow(html2):
+                        return html2
+            except Exception:
+                if attempt < max_retries - 1:
+                    time.sleep(1)
+        return ""
+
+    def _fetch_detail_html(self, dr, vid):
+        """
+        抓取详情页 HTML，三步走：
+          1. 直接 GET /{dr}/{vid}（Referer = 分类列表页）
+          2. 若遇 PoW → 解题后重试
+          3. 若登录态失效（含 "请先登录"）→ 重新登录后再试
+        """
+        self._ensure_session()
+        detail_url = f"{self.host}/{dr}/{vid}"
+        ref = f"{self.host}/{dr}"
+        hdrs = {
+            "Referer": ref,
+            "User-Agent": self.ua,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+        }
+        for attempt in range(3):
+            try:
+                r = self.session.get(detail_url, headers=hdrs, timeout=20)
+                r.encoding = r.apparent_encoding or "utf-8"
+                html = r.text
+
+                # PoW 拦截
+                if self._needs_pow(html):
+                    ok, _ = self._do_pow_if_needed(detail_url)
+                    if ok:
+                        r = self.session.get(detail_url, headers=hdrs, timeout=20)
+                        r.encoding = r.apparent_encoding or "utf-8"
+                        html = r.text
+
+                # 登录态失效
+                if self._needs_login(html, r.url):
+                    if self.username and self.password:
+                        self._do_pow_if_needed(f"{self.host}/tv")
+                        self._login_ok = self._login()
+                        r = self.session.get(detail_url, headers=hdrs, timeout=20)
+                        r.encoding = r.apparent_encoding or "utf-8"
+                        html = r.text
+
+                if "_obj.player" in html or "vod-detail" in html or vid in html:
+                    return html
+            except Exception:
+                time.sleep(1)
+        return ""
+
+    def _strip_tags(self, s):
+        return re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', s or '')).strip()
+
+    def _parse_detail_meta(self, html):
+        """从 _obj.d JSON 直接提取元数据，精准无误"""
+        meta = {"year": "", "area": "", "actor": "", "director": "", "content": "", "remarks": ""}
+        if not html:
+            return meta
+
+        # 直接读 _obj.d = {...}
+        d = self._obj(html, "d")
+        if not isinstance(d, dict):
+            return meta
+
+        meta["year"]     = str(d.get("year", ""))
+        meta["director"] = " / ".join(d.get("daoyan", []))
+        meta["actor"]    = " / ".join(d.get("zhuyan", []))
+        meta["area"]     = " / ".join(d.get("diqu", []))
+        meta["content"]  = d.get("summary", "")
+        meta["remarks"]  = self._strip_tags(d.get("status", "")).split("，")[0].strip()
+
+        return meta
+
+    def detailContent(self, ids):
+        if ids and ids[0] == self.AUTH_ITEM:
+            self._show_login_dialog()
+            address = self._login_url()
+            return {"list": [{
+                "vod_id": self.AUTH_ITEM, "vod_name": "观影登录设置",
+                "vod_content": "手机扫描电视弹窗中的二维码，填写配对码后保存账号密码或 Cookie。也可以在电视弹窗输入，信息保存在本机。\n配对码 " + self._pair_code + "\n" +
+                    ("浏览器填写地址\n" + address if address else "请在电视上输入登录信息"),
+                "vod_play_from": "", "vod_play_url": ""
+            }]}
+        if ids and ids[0] == "guanying_connection_status":
+            return {"list": [{
+                "vod_id": ids[0], "vod_name": "观影连接状态",
+                "vod_content": "观影本地登录版。" + self._last_error,
+                "vod_play_from": "", "vod_play_url": ""
+            }]}
+        item = self._b64d(ids[0])
+        if not isinstance(item, dict):
+            return {"list": []}
+        dr = item.get("dir", "mv")
+        vid = item.get("id", "")
+        title = item.get("title", "未知")
+
+        # ── Step 1：优先抓详情页 HTML（含 _obj.player 播放列表 + 元数据）──
+        html = self._fetch_detail_html(dr, vid)
+        player = self._obj(html, "player") if html else None
+        pl = player.get("playlist", []) if isinstance(player, dict) else []
+
+        # ── Step 2：HTML 取不到播放列表时降级走 REST API ──
+        if not pl:
+            down = self._json_get(f"/res/downurl/{dr}/{vid}", f"{self.host}/{dr}/{vid}")
+            if isinstance(down, dict):
+                pl = down.get("playlist", [])
+
+        # ── Step 3：组装剧集列表 ──
+        pf, pu = [], []
+        for line in pl:
+            if not isinstance(line, dict):
+                continue
+            name = line.get("t", "在线播放")
+            if "西瓜" not in name or any(kw in name for kw in self.SKIP_KEYWORDS):
+                continue
+            eps = self._parse_episodes(line.get("list", []))
+            if not eps:
+                continue
+            line_i = line.get("i", "")
+            encoded = [
+                f"{ep_name}${self._b64e({'line': line_i, 'ep': idx, 'ep_name': ep_name, 'vid': vid, 'dir': dr})}"
+                for idx, ep_name in enumerate(eps, 1)
+            ]
+            pf.append(name)
+            pu.append("#".join(encoded))
+
+        if not pf:
+            return {"list": [], "msg": self._last_error or "本片暂无西瓜线路"}
+
+        # ── Step 4：补充详情元数据 ──
+        meta = self._parse_detail_meta(html)
+
+        return {
+            "list": [{
+                "vod_id": ids[0],
+                "vod_name": title,
+                "vod_pic": self._pic(dr, vid),
+                "vod_year": meta["year"],
+                "vod_area": meta["area"],
+                "vod_actor": meta["actor"],
+                "vod_director": meta["director"],
+                "vod_content": meta["content"],
+                "vod_remarks": meta["remarks"] or item.get("remarks", ""),
+                "vod_play_from": "$$$".join(pf),
+                "vod_play_url": "$$$".join(pu)
+            }]
+        }
+
+    def playerContent(self, flag, id, vipFlags):
+        if "西瓜" not in str(flag):
+            return {"parse": 0, "jx": 0, "url": ""}
+        if not id or id == "noop":
+            return {"parse": 0, "jx": 0, "url": ""}
+        payload = self._b64d(id)
+        if not isinstance(payload, dict):
+            return {"parse": 0, "jx": 0, "url": ""}
+        line_i = payload.get("line", "")
+        ep_idx = payload.get("ep", 1)
+        vid = payload.get("vid", line_i)
+        dr = payload.get("dir", "tv")
+        url = self._fetch_play_url(line_i, ep_idx, vid, dr)
+        if url and url.startswith("http"):
+            referer = self.host + f"/{dr}/{vid}"
+            url = self._prepare_ad_playback(url, referer)
+            return {"parse": 0, "jx": 0, "url": url,
+                    "header": {"User-Agent": self.ua, "Referer": referer}}
+        return {"parse": 0, "jx": 0, "url": "", "msg": "西瓜线路解析失败"}
+
+    def _filter_ad_playlist(self, text):
+        """Only the complete, repeated two-block signature verified on the site.
+
+        Do not copy the site's broad rule which removes arbitrary short blocks.
+        Encryption / implicit byte offsets / live updates need their original
+        sequence state, so leave those playlists intact. No media is decoded.
+        """
+        status = {"state": "unchanged", "removed_segments": 0, "removed_seconds": 0}
+        if not self._ad_enabled:
+            status["state"] = "disabled"
+            return text, status
+        lines = text.splitlines()
+        stripped = [line.strip() for line in lines]
+        unsafe = ("#EXT-X-KEY:", "#EXT-X-MAP:", "#EXT-X-BYTERANGE:",
+                  "#EXT-X-PART", "#EXT-X-SKIP:", "#EXT-X-DEFINE:",
+                  "#EXT-X-DATERANGE:", "#EXT-X-GAP")
+        if ("#EXT-X-ENDLIST" not in stripped or
+                any(line.startswith(unsafe) for line in stripped)):
+            status["state"] = "unsupported_kept"
+            return text, status
+        groups = [[]]
+        for line in lines:
+            if line.strip() == "#EXT-X-DISCONTINUITY":
+                groups.append([])
+            groups[-1].append(line)
+        signatures, offsets, total = [], [], 0
+        try:
+            for group in groups:
+                values = tuple(int(round(float(line.strip().split(":", 1)[1].split(",")[0]) * 1000000))
+                               for line in group if line.strip().startswith("#EXTINF:"))
+                uris = [line for line in group if line.strip() and not line.strip().startswith("#")]
+                if len(values) != len(uris) or any(value <= 0 for value in values):
+                    return text, dict(status, state="malformed_kept")
+                signatures.append(values)
+                offsets.append(total)
+                total += sum(values)
+        except (ValueError, OverflowError):
+            return text, dict(status, state="malformed_kept")
+        # Full durations, not just the first two EXTINF values. Both blocks
+        # must recur together, well apart, with normal programme on both sides.
+        pair = ((6880000, 3440000, 2760000), (5760000, 920000))
+        matches = [i for i in range(1, len(groups) - 1)
+                   if signatures[i] == pair[0] and signatures[i + 1] == pair[1]
+                   and offsets[i] >= 60000000
+                   and total - offsets[i] - 19760000 >= 60000000]
+        if (not 2 <= len(matches) <= 6 or
+                any(offsets[b] - offsets[a] < 120000000 for a, b in zip(matches, matches[1:])) or
+                len(matches) * 19760000 > min(120000000, total * 0.05)):
+            return text, status
+        removed = set(j for i in matches for j in (i, i + 1))
+        for i in removed:
+            for line in groups[i]:
+                marker = line.strip()
+                if marker.startswith("#") and not (marker == "#EXT-X-DISCONTINUITY" or
+                        marker.startswith(("#EXTINF:", "#EXT-X-PROGRAM-DATE-TIME:"))):
+                    return text, dict(status, state="unsupported_kept")
+        result = []
+        for i, group in enumerate(groups):
+            if i not in removed:
+                result.extend(group)
+        # ENDLIST can be in a final removed group in other formats; the guards
+        # above prohibit that, and this also makes the invariant explicit.
+        if not any(line.strip() == "#EXT-X-ENDLIST" for line in result):
+            return text, dict(status, state="malformed_kept")
+        status.update({"state": "filtered", "removed_segments": len(matches) * 5,
+                       "removed_seconds": round(len(matches) * 19.76, 3),
+                       "original_seconds": round(total / 1000000.0, 3),
+                       "result_seconds": round((total - len(matches) * 19760000) / 1000000.0, 3)})
+        return "\n".join(result) + "\n", status
+
+    def _manifest_url(self, token):
+        base = self.getProxyUrl(local=True)
+        if not base or not base.startswith("http"):
+            raise ValueError("本机代理不可用")
+        return base + ("&" if "?" in base else "?") + "siteKey=" + quote("观影_py") + "&gy=m3u8&id=" + token
+
+    def _register_manifest(self, url, referer, depth=0):
+        if depth > 4 or urlsplit(url).scheme not in ("http", "https"):
+            raise ValueError("不支持的播放清单")
+        with self._manifest_lock:
+            now = time.monotonic()
+            for key in list(self._manifests):
+                if now - self._manifests[key]["created"] > 21600:
+                    del self._manifests[key]
+            for token, entry in self._manifests.items():
+                if (entry["url"], entry["referer"], entry["depth"]) == (url, referer, depth):
+                    return token
+            while len(self._manifests) >= 32:
+                del self._manifests[next(iter(self._manifests))]
+            token = base64.urlsafe_b64encode(os.urandom(18)).decode().rstrip("=") + ".m3u8"
+            self._manifests[token] = {"url": url, "referer": referer, "depth": depth, "created": now}
+            return token
+
+    def _download_manifest(self, url, referer):
+        # A separate session: never send the site's account Cookie to a CDN.
+        with requests.Session() as media:
+            with media.get(url, headers={"User-Agent": self.ua, "Referer": referer},
+                           timeout=(4, 8), verify=False, stream=True) as response:
+                response.raise_for_status()
+                chunks, size = [], 0
+                deadline = time.monotonic() + 10
+                for chunk in response.iter_content(16384):
+                    size += len(chunk)
+                    if size > 1024 * 1024 or time.monotonic() > deadline:
+                        raise ValueError("播放清单过大或读取超时")
+                    chunks.append(chunk)
+                text = b"".join(chunks).decode("utf-8-sig")
+                if not text.lstrip().startswith("#EXTM3U"):
+                    raise ValueError("非播放清单")
+                return text, response.url
+
+    def _render_manifest(self, token):
+        with self._manifest_lock:
+            entry = self._manifests.get(token)
+            if entry is None:
+                raise ValueError("播放清单已失效，请重新打开剧集")
+            if entry.get("body") is not None:
+                self._ad_status = dict(entry.get("status", {}))
+                return entry["body"]
+        text, final_url = self._download_manifest(entry["url"], entry["referer"])
+        master = any(line.strip().startswith(("#EXT-X-STREAM-INF:", "#EXT-X-I-FRAME-STREAM-INF:", "#EXT-X-MEDIA:"))
+                     for line in text.splitlines())
+        if master:
+            status = {"state": "master_loaded"}
+            if "#EXT-X-DEFINE:" in text:
+                self._ad_status = {"state": "unsupported_kept"}
+                return text
+        else:
+            text, status = self._filter_ad_playlist(text)
+        def resource(uri, child=False):
+            absolute = urljoin(final_url, uri)
+            if child and urlsplit(absolute).scheme in ("http", "https"):
+                child_token = self._register_manifest(absolute, entry["referer"], entry["depth"] + 1)
+                return self._manifest_url(child_token)
+            return absolute
+        result = []
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                line = resource(stripped, master)
+            elif stripped.startswith("#"):
+                child = master and stripped.startswith(("#EXT-X-MEDIA:", "#EXT-X-I-FRAME-STREAM-INF:"))
+                line = re.sub(r'(?<![A-Z0-9-])URI="([^"]+)"',
+                              lambda match: 'URI="' + resource(match.group(1), child) + '"', line)
+            result.append(line)
+        body = "\n".join(result) + "\n"
+        with self._manifest_lock:
+            self._ad_status = status
+            # Cache immutable VOD only; a live manifest must be refreshed.
+            if master or "#EXT-X-ENDLIST" in text:
+                entry["body"] = body
+                entry["status"] = dict(status)
+            if sum(len(item.get("body", "")) for item in self._manifests.values()) > 4 * 1024 * 1024:
+                for item in self._manifests.values():
+                    if item is not entry:
+                        item.pop("body", None)
+        return body
+
+    def _serve_manifest(self, token):
+        try:
+            return [200, "application/vnd.apple.mpegurl", self._render_manifest(token)]
+        except Exception as exc:
+            self._ad_status = {"state": "manifest_error", "error": type(exc).__name__}
+            return [502, "text/plain; charset=utf-8", "播放清单读取失败，请重新打开剧集或关闭广告过滤后重试"]
+
+    def _prepare_ad_playback(self, url, referer):
+        if not self._ad_enabled:
+            self._ad_status = {"state": "disabled"}
+            return url
+        token = None
+        try:
+            token = self._register_manifest(url, referer)
+            proxy_url = self._manifest_url(token)
+            body = self._render_manifest(token)
+            # Most Xigua entries have one variant. Inspect it now so a network
+            # failure can still fall back to the complete original master.
+            for unused in range(4):
+                children = [line.strip() for line in body.splitlines()
+                            if line.strip() and not line.strip().startswith("#")]
+                if (self._ad_status.get("state") != "master_loaded" or
+                        len(children) != 1 or "#EXT-X-MEDIA:" in body or
+                        "#EXT-X-I-FRAME-STREAM-INF:" in body):
+                    break
+                child = parse_qs(urlsplit(children[0]).query).get("id", [""])[0]
+                body = self._render_manifest(child)
+            if self._ad_status.get("state") in ("unchanged", "unsupported_kept", "malformed_kept"):
+                return url
+            return proxy_url
+        except Exception as exc:
+            # Initial inspection failure must not take away a working stream.
+            self._ad_status = {"state": "original_fallback", "error": type(exc).__name__}
+            return url
+
+    def _fetch_play_url(self, line_i, ep_idx, vid="", dr="tv"):
+        if not line_i:
+            return ""
+        self._ensure_session()
+        page_url = f"{self.host}/py/{line_i}/{ep_idx}"
+        ref = f"{self.host}/{dr}/{vid}" if vid else f"{self.host}/{dr}"
+        hdrs = {
+            "Referer": ref,
+            "User-Agent": self.ua,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        }
+        try:
+            html = self._fetch_page_with_pow(page_url, hdrs)
+            if not html and self.username and self.password:
+                self._do_pow_if_needed(f"{self.host}/{dr}")
+                self._login_ok = self._login()
+                html = self._fetch_page_with_pow(page_url, hdrs)
+            if html:
+                player = self._obj(html, "player")
+                if isinstance(player, dict):
+                    url = player.get("url", "").strip()
+                    if url.startswith("http"):
+                        return url
+                m = re.search(r'"url"\s*:\s*"(https?[^"]+\.m3u8)"', html)
+                if m:
+                    return m.group(1).replace("\\/", "/")
+        except Exception:
+            pass
+        return ""
+
+    # ─────────────────────────────────────────────────────────
+    # 调试工具：把详情页关键 HTML 片段 dump 成搜索结果返回
+    # 用法：在 TVBox 搜索框输入  __debug__:{dr}/{vid}
+    #       例如：__debug__:tv/12345
+    # 返回的"搜索结果"的 vod_content 就是 HTML 片段，方便肉眼核对结构
+    # ─────────────────────────────────────────────────────────
+    def searchContent(self, key, quick, pg="1"):
+        key = str(key).strip() if key else ""
+        # 调试模式
+        if key.startswith("__debug__:"):
+            parts = key[len("__debug__:"):].strip().split("/")
+            dr = parts[0] if parts else "tv"
+            vid = parts[1] if len(parts) > 1 else ""
+            if vid:
+                html = self._fetch_detail_html(dr, vid)
+                meta = self._parse_detail_meta(html)
+                # 截取 HTML 中间 2000 字符帮助定位结构
+                snippet = html[max(0, len(html)//2 - 1000): len(html)//2 + 1000] if html else "抓取失败"
+                snippet_clean = re.sub(r'<script[\s\S]*?</script>', '', snippet)
+                snippet_clean = re.sub(r'<style[\s\S]*?</style>', '', snippet_clean)
+                return {
+                    "list": [{
+                        "vod_id": self._b64e({"id": vid, "dir": dr, "title": "DEBUG"}),
+                        "vod_name": f"[调试] {dr}/{vid}",
+                        "vod_pic": self._pic(dr, vid),
+                        "vod_remarks": f"导演:{meta['director']} 地区:{meta['area']} 年:{meta['year']}",
+                        "vod_content": f"演员:{meta['actor']}\n简介:{meta['content']}\n---HTML片段---\n{snippet_clean[:800]}"
+                    }],
+                    "page": 1, "pagecount": 1, "limit": 1, "total": 1
+                }
+        # 正常搜索
+        from urllib.parse import quote as _q
+        d = self._json_get("/res/search_suggest?q=" + _q(key))
+        items = [
+            self._vod(v.get("title", ""), v.get("id", ""), v.get("dir", "mv"), v.get("year", ""), v)
+            for v in (d if isinstance(d, list) else [])
+            if v.get("dir") in ("tv", "mv")
+        ]
+        return {"list": items, "page": 1, "pagecount": 1, "limit": 30, "total": len(items)}
