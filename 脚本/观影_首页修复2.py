@@ -310,7 +310,7 @@ class Spider(Spider):
         cookie = str((saved or {}).get("cookie") or "")
         names = {part.strip().split("=", 1)[0] for part in cookie.split(";") if "=" in part}
         return {
-            "version": "20261206-ad-filter-1",
+            "version": "20261207-ad-filter-2",
             "storage_path": self._auth_path,
             "file_exists": bool(self._auth_path and os.path.isfile(self._auth_path)),
             "file_readable": saved is not None,
@@ -1268,7 +1268,7 @@ document.getElementById('storage').ontoggle=function(){if(!this.open)return;var 
         return {"parse": 0, "jx": 0, "url": "", "msg": "西瓜线路解析失败"}
 
     def _filter_ad_playlist(self, text):
-        """Only the complete, repeated two-block signature verified on the site.
+        """Only the complete, repeated five-segment signature verified on the site.
 
         Do not copy the site's broad rule which removes arbitrary short blocks.
         Encryption / implicit byte offsets / live updates need their original
@@ -1305,18 +1305,29 @@ document.getElementById('storage').ontoggle=function(){if(!this.open)return;var 
                 total += sum(values)
         except (ValueError, OverflowError):
             return text, dict(status, state="malformed_kept")
-        # Full durations, not just the first two EXTINF values. Both blocks
-        # must recur together, well apart, with normal programme on both sides.
-        pair = ((6880000, 3440000, 2760000), (5760000, 920000))
-        matches = [i for i in range(1, len(groups) - 1)
-                   if signatures[i] == pair[0] and signatures[i + 1] == pair[1]
-                   and offsets[i] >= 60000000
-                   and total - offsets[i] - 19760000 >= 60000000]
+        # Segment contents are identical across episodes, but discontinuities
+        # may split the same five segments 3+2, 2+3, or otherwise. Match full
+        # groups only, at both ends, without cutting into any programme group.
+        pattern = (6880000, 3440000, 2760000, 5760000, 920000)
+        matches = []
+        for start in range(1, len(groups)):
+            values = ()
+            for end in range(start, min(start + len(pattern), len(groups))):
+                if not signatures[end]:
+                    break
+                values += signatures[end]
+                if values != pattern[:len(values)]:
+                    break
+                if values == pattern:
+                    if (offsets[start] >= 60000000 and
+                            total - offsets[start] - 19760000 >= 60000000):
+                        matches.append((start, end + 1))
+                    break
         if (not 2 <= len(matches) <= 6 or
-                any(offsets[b] - offsets[a] < 120000000 for a, b in zip(matches, matches[1:])) or
+                any(offsets[b[0]] - offsets[a[0]] < 120000000 for a, b in zip(matches, matches[1:])) or
                 len(matches) * 19760000 > min(120000000, total * 0.05)):
             return text, status
-        removed = set(j for i in matches for j in (i, i + 1))
+        removed = set(j for start, end in matches for j in range(start, end))
         for i in removed:
             for line in groups[i]:
                 marker = line.strip()
