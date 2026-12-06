@@ -83,6 +83,7 @@ class Spider(Spider):
         self._prompted = False
         self._auth_message = ""
         self._verification = {}
+        self._login_qr_status = {"state": "not_opened"}
         self._form_token = base64.urlsafe_b64encode(os.urandom(24)).decode().rstrip("=")
         self._pair_code = "%06d" % (int.from_bytes(os.urandom(4), "big") % 1000000)
         self._pair_failures = 0
@@ -279,7 +280,7 @@ class Spider(Spider):
         cookie = str((saved or {}).get("cookie") or "")
         names = {part.strip().split("=", 1)[0] for part in cookie.split(";") if "=" in part}
         return {
-            "version": "20261206-native-pow-1",
+            "version": "20261206-login-qr-1",
             "storage_path": self._auth_path,
             "file_exists": bool(self._auth_path and os.path.isfile(self._auth_path)),
             "file_readable": saved is not None,
@@ -291,7 +292,21 @@ class Spider(Spider):
             "host": self.host,
             "last_error": self._last_error,
             "verification": dict(self._verification),
+            "login_qr": dict(self._login_qr_status),
         }
+
+    def _login_qr_bitmap(self, url):
+        # Reuse the client's local encoder; the payload is only the LAN settings URL.
+        try:
+            from java import jclass
+            bitmap = jclass("com.fongmi.android.tv.utils.QRCode").getBitmap(url, 200, 4)
+            if bitmap is not None and bitmap.getWidth() > 0:
+                self._login_qr_status = {"state": "ready", "width": bitmap.getWidth(), "height": bitmap.getHeight()}
+                return bitmap
+            self._login_qr_status = {"state": "unavailable"}
+        except Exception as exc:
+            self._login_qr_status = {"state": "unavailable", "error": type(exc).__name__}
+        return None
 
     def _needs_login(self, text, url=""):
         return ("请先登录" in text or "未登录，访问受限" in text or
@@ -356,8 +371,32 @@ class Spider(Spider):
                         padding = int(18 * density)
                         layout.setPadding(padding, padding, padding, padding)
                         tip = jclass("android.widget.TextView")(activity)
-                        tip.setText("填写账号和密码，或者只填 Cookie。保存后重新进入观影。")
+                        tip.setText("手机扫码后填写账号密码或 Cookie，保存后返回并重新进入观影。也可在下方用遥控器填写。")
                         layout.addView(tip)
+                        url = owner._login_url()
+                        if url:
+                            pairing = jclass("android.widget.LinearLayout")(activity)
+                            pairing.setOrientation(0)
+                            pairing.setGravity(17)
+                            bitmap = owner._login_qr_bitmap(url)
+                            if bitmap is not None:
+                                qr = jclass("android.widget.ImageView")(activity)
+                                qr.setImageBitmap(bitmap)
+                                qr.setContentDescription("观影手机登录设置二维码")
+                                qr.setFocusable(False)
+                                size = int(200 * density)
+                                pairing.addView(qr, jclass("android.widget.LinearLayout$LayoutParams")(size, size))
+                                owner._ui_refs.extend([qr, bitmap])
+                            address = jclass("android.widget.TextView")(activity)
+                            address.setPadding(padding, 0, 0, 0)
+                            address_text = "手机扫码设置\n手机与电视连接同一 Wi-Fi\n\n配对码 " + owner._pair_code
+                            if bitmap is None:
+                                address_text = "配对码 " + owner._pair_code + "\n填写地址\n" + url
+                            address.setText(address_text)
+                            address.setTextIsSelectable(True)
+                            address.setTextSize(18.0)
+                            pairing.addView(address, jclass("android.widget.LinearLayout$LayoutParams")(0, -2, 1.0))
+                            layout.addView(pairing)
                         inputs = []
                         for hint, kind in [("用户名", 1), ("密码", 129), ("Cookie（可选，与账号密码二选一）", 131201)]:
                             edit = jclass("android.widget.EditText")(activity)
@@ -367,13 +406,6 @@ class Spider(Spider):
                             layout.addView(edit)
                             inputs.append(edit)
                         inputs[0].setText(owner.username)
-                        url = owner._login_url()
-                        if url:
-                            address = jclass("android.widget.TextView")(activity)
-                            address.setText("电脑配对码 " + owner._pair_code + "\n电脑填写地址\n" + url)
-                            address.setTextIsSelectable(True)
-                            address.setTextSize(14.0)
-                            layout.addView(address)
                         builder = jclass("android.app.AlertDialog$Builder")(activity)
                         builder.setTitle("观影登录设置")
                         scroll = jclass("android.widget.ScrollView")(activity)
@@ -386,6 +418,8 @@ class Spider(Spider):
                         dismissed = Dismiss()
                         dialog.setOnDismissListener(dismissed)
                         dialog.show()
+                        if url and bitmap is not None:
+                            owner._login_qr_status["state"] = "displayed"
 
                         def save():
                             try:
@@ -1091,8 +1125,8 @@ document.getElementById('storage').ontoggle=function(){if(!this.open)return;var 
             address = self._login_url()
             return {"list": [{
                 "vod_id": self.AUTH_ITEM, "vod_name": "观影登录设置",
-                "vod_content": "在电视弹窗填写账号密码，或者填写 Cookie。信息保存在本机。\n电脑配对码 " + self._pair_code + "\n" +
-                    ("电脑填写地址\n" + address if address else "请在电视上输入登录信息"),
+                "vod_content": "手机扫描电视弹窗中的二维码，填写配对码后保存账号密码或 Cookie。也可以在电视弹窗输入，信息保存在本机。\n配对码 " + self._pair_code + "\n" +
+                    ("浏览器填写地址\n" + address if address else "请在电视上输入登录信息"),
                 "vod_play_from": "", "vod_play_url": ""
             }]}
         if ids and ids[0] == "guanying_connection_status":
