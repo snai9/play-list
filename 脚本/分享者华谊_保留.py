@@ -489,7 +489,7 @@ class Spider(BaseSpider):
 _TVBOX_DROP_LINES = []
 _TVBOX_LINE_ORDER = []
 _TVBOX_DROP_SUB = []
-_TVBOX_ORDER_SUB = ["K蓝光", "Z蓝光"]
+_TVBOX_ORDER_SUB = ["Z蓝光", "K蓝光"]
 _TVBOX_SINK_SUB = []
 _TVBOX_LINE_CAP = 0
 _TVBOX_ZY_CDN = []
