@@ -94,7 +94,10 @@ class Spider:
         }
         self.s = self.session = self.sess = _requests.Session() if _requests else None
         self._extend = {}
+        self._sites = [self.site]
+        self._request_timeout = 8
         self._home = None
+        self._home_cards = None
         self._challenged = False
 
     def getName(self):
@@ -136,14 +139,15 @@ class Spider:
             self.s = self.session = self.sess = _requests.Session()
         self._challenged = False
         self._home = None
+        self._home_cards = None
         return self._challenge()
 
     def _challenge(self):
         if self.s is None:
             return False
-        for _ in range(3):
+        for _ in range(2):
             try:
-                r = self.s.get(self.site + "/", headers=self.header, timeout=12)
+                r = self.s.get(self.site + "/", headers=self.header, timeout=self._request_timeout)
                 t = r.text
             except Exception:
                 time.sleep(2)
@@ -159,7 +163,7 @@ class Spider:
             try:
                 h = dict(self.header)
                 h["Content-Type"] = "application/x-www-form-urlencoded"
-                rr = self.s.post(self.site + "/robot.php", data=data, headers=h, timeout=12)
+                rr = self.s.post(self.site + "/robot.php", data=data, headers=h, timeout=self._request_timeout)
                 if rr.status_code == 200 and "ok" in rr.text:
                     self._challenged = True
                     return True
@@ -168,27 +172,53 @@ class Spider:
             time.sleep(2)
         return False
 
+    def _url_for_site(self, url, site):
+        m = re.match(r"https?://[^/]+", str(url))
+        if not m:
+            return url
+        return site.rstrip("/") + url[m.end():]
+
+    def _activate_site(self, site):
+        self.site = site.rstrip("/")
+        self.header["Referer"] = self.site
+
     def _get(self, url, referer=None, _depth=0):
         h = dict(self.header)
         if referer:
             h["Referer"] = referer
         text = ""
-        if self.s is not None:
-            try:
-                r = self.s.get(url, headers=h, timeout=12, allow_redirects=True)
-                if r.status_code < 400:
-                    text = r.text
-            except Exception:
-                text = ""
-        if not text:
-            try:
-                import urllib.request
-                req = urllib.request.Request(url, headers=h)
-                with urllib.request.urlopen(req, timeout=12) as resp:
-                    text = resp.read().decode("utf-8", "ignore")
-            except Exception:
-                text = ""
-        if "人机验证" in text and _depth < 2:
+        sites = [self.site]
+        for site in self._sites:
+            if site not in sites:
+                sites.append(site)
+        for site in sites:
+            target = self._url_for_site(url, site)
+            if referer:
+                h["Referer"] = self._url_for_site(referer, site)
+            else:
+                h["Referer"] = site
+            if self.s is not None:
+                try:
+                    r = self.s.get(target, headers=h, timeout=self._request_timeout, allow_redirects=True)
+                    if r.status_code < 400:
+                        text = r.text
+                        if text and "人机验证" not in text:
+                            self._activate_site(site)
+                            return text
+                except Exception:
+                    pass
+            else:
+                try:
+                    import urllib.request
+                    req = urllib.request.Request(target, headers=h)
+                    with urllib.request.urlopen(req, timeout=self._request_timeout) as resp:
+                        text = resp.read().decode("utf-8", "ignore")
+                    if text and "人机验证" not in text:
+                        self._activate_site(site)
+                        return text
+                except Exception:
+                    pass
+        if "人机验证" in text and _depth < 1:
             if self._challenge():
                 return self._get(url, referer=referer, _depth=_depth + 1)
         return text
@@ -267,34 +297,65 @@ class Spider:
             except Exception:
                 pass
         host = self._extend.get("host") or self._extend.get("site")
+        hosts = self._extend.get("hosts") or []
+        if isinstance(hosts, str):
+            hosts = [x.strip() for x in hosts.split(",") if x.strip()]
+        candidates = []
         if host:
-            host = str(host).strip()
-            if "://" not in host:
-                host = "https://" + host
-            self.site = host.rstrip("/")
-            self.header["Referer"] = self.site
+            candidates.append(host)
+        if isinstance(hosts, (list, tuple)):
+            candidates.extend(hosts)
+        if not candidates:
+            candidates.append(self.site)
+        normalized = []
+        for item in candidates:
+            item = str(item).strip()
+            if not item:
+                continue
+            if "://" not in item:
+                item = "https://" + item
+            item = item.rstrip("/")
+            if item.startswith("https://") or item.startswith("http://"):
+                if item not in normalized:
+                    normalized.append(item)
+        if normalized:
+            self._sites = normalized
+            self._activate_site(normalized[0])
+        timeout = self._extend.get("timeout")
+        try:
+            timeout = int(timeout)
+            if 3 <= timeout <= 15:
+                self._request_timeout = timeout
+        except Exception:
+            pass
+        self._home = None
+        self._home_cards = None
+
+    def _home_list(self):
+        if self._home is None:
+            self._home = self._get(self.site + "/")
+        if self._home_cards is None:
+            self._home_cards = self._cards(self._home or "")[:36]
+        return self._home_cards
 
     def homeContent(self, filter=None):
-        if self._home is None:
-            self._home = self._get(self.site + "/")
         cats = [{"type_id": t, "type_name": n} for t, n in self.CATS]
-        return {"class": cats, "filters": self._filters(), "list": self._cards(self._home or "")[:36]}
+        return {"class": cats, "filters": self._filters(), "list": self._home_list()}
 
     def homeVideoContent(self):
-        if self._home is None:
-            self._home = self._get(self.site + "/")
-        return {"list": self._cards(self._home or "")[:36]}
+        return {"list": self._home_list()}
 
     def categoryContent(self, tid, pg=1, filter=None, extend=None):
         try:
             pg = int(pg)
         except Exception:
             pg = 1
-        ext = {}
         if isinstance(extend, dict):
-            ext = extend
+            ext = dict(extend)
         elif isinstance(self._extend, dict):
-            ext = self._extend
+            ext = dict(self._extend)
+        else:
+            ext = {}
         if isinstance(filter, dict):
             for k, v in filter.items():
                 ext.setdefault(k, v)
@@ -497,13 +558,13 @@ class Spider:
         return ""
 
     def _api_url(self, blob, referer):
-        for _ in range(3):
+        for _ in range(2):
             try:
                 if self.s is not None:
                     h = dict(self.header)
                     h["Content-Type"] = "application/x-www-form-urlencoded"
-                    h["Referer"] = referer
-                    r = self.s.post(self.site + "/kkyplayer/api.php", data={"vid": blob}, headers=h, timeout=12)
+                    h["Referer"] = self._url_for_site(referer, self.site)
+                    r = self.s.post(self.site + "/kkyplayer/api.php", data={"vid": blob}, headers=h, timeout=self._request_timeout)
                     if r.status_code == 200:
                         d = r.json().get("data") or {}
                         u = _resolve_url(str(d.get("url") or ""))
