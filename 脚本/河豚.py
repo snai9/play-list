@@ -636,8 +636,8 @@ class Spider(BaseSpider):
 
 
 # ---- TVBox 本地线路过滤（自动生成，勿改） ----
-_TVBOX_DROP_LINES = ["B超高清 (bfzym3u8)", "QQ蓝光 (qq)", "蓝光4K (zijianm3u8)"]
-_TVBOX_LINE_ORDER = ["K蓝光 (Ksvideo)", "蓝光4K (zijianm3u8)", "B超高清 (bfzym3u8)", "Z蓝光 (bytedance)", "F蓝光 (fym3u8)", "QQ蓝光 (qq)"]
+_TVBOX_DROP_LINES = ["B超高清 (bfzym3u8)", "QQ蓝光 (qq)", "Z蓝光 (bytedance)", "蓝光4K (zijianm3u8)"]
+_TVBOX_LINE_ORDER = ["K蓝光 (Ksvideo)", "Z蓝光 (bytedance)", "B超高清 (bfzym3u8)", "QQ蓝光 (qq)", "蓝光4K (zijianm3u8)"]
 _TVBOX_DROP_SUB = []
 _TVBOX_ORDER_SUB = []
 _TVBOX_SINK_SUB = []

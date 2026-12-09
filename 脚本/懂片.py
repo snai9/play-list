@@ -762,8 +762,8 @@ class Spider(BaseSpider):
 
 
 # ---- TVBox 本地线路过滤（自动生成，勿改） ----
-_TVBOX_DROP_LINES = ["1080P-专享U", "4K官方C", "专享4K-Y", "官方V", "腾讯视频"]
-_TVBOX_LINE_ORDER = ["官方R", "官方S", "官方Z", "官方B", "1080P-专享U", "官方C", "腾讯视频", "专享4K-Y", "4K官方C", "官方V"]
+_TVBOX_DROP_LINES = ["官方B", "官方S", "官方V", "腾讯视频"]
+_TVBOX_LINE_ORDER = ["官方R", "官方B", "官方Z", "1080P-专享U", "官方C", "专享4K-Y", "4K官方C", "官方S", "官方V", "腾讯视频"]
 _TVBOX_DROP_SUB = []
 _TVBOX_ORDER_SUB = []
 _TVBOX_SINK_SUB = []
