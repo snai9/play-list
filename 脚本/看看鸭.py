@@ -65,6 +65,18 @@ def _resolve_url(blob):
         return ""
 
 
+def _decode_kky2(blob):
+    data = _b64(blob)
+    out = []
+    for b in data[1::3]:
+        ch = chr(b)
+        if ch in _CHARS:
+            out.append(_CHARS[(_CHARS.index(ch) + 59) % 62])
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 class Spider:
     CATS = [("dianying", "电影"), ("juji", "剧集"), ("zongyi", "综艺"), ("dongman", "动漫")]
     SORTS = [("time", "时间排序"), ("hits", "人气排序"), ("score", "评分排序")]
@@ -558,21 +570,33 @@ class Spider:
         return ""
 
     def _api_url(self, blob, referer):
-        for _ in range(2):
-            try:
-                if self.s is not None:
+        endpoints = ["/yaplay/api.php", "/kkyplayer/api.php"]
+        if not self.site.lower().endswith("kankanya.pro"):
+            endpoints.reverse()
+        for endpoint in endpoints:
+            for _ in range(2):
+                try:
+                    if self.s is None:
+                        continue
                     h = dict(self.header)
                     h["Content-Type"] = "application/x-www-form-urlencoded"
                     h["Referer"] = self._url_for_site(referer, self.site)
-                    r = self.s.post(self.site + "/kkyplayer/api.php", data={"vid": blob}, headers=h, timeout=self._request_timeout)
-                    if r.status_code == 200:
-                        d = r.json().get("data") or {}
-                        u = _resolve_url(str(d.get("url") or ""))
-                        if u.startswith("http"):
-                            return u
-            except Exception:
-                pass
-            time.sleep(1)
+                    r = self.s.post(self.site + endpoint, data={"vid": blob}, headers=h, timeout=self._request_timeout)
+                    if r.status_code != 200:
+                        continue
+                    d = r.json().get("data") or {}
+                    encoded = str(d.get("url") or "")
+                    if not encoded:
+                        continue
+                    if str(d.get("urlmode")) == "2":
+                        u = _decode_kky2(encoded)
+                    else:
+                        u = _resolve_url(encoded)
+                    if u.startswith("http"):
+                        return u
+                except Exception:
+                    pass
+                time.sleep(1)
         return ""
 
     def playerContent(self, flag, ids, vipFlags=None):
