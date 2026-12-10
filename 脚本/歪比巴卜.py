@@ -23,8 +23,53 @@ _easyocr_reader = None
 import urllib.request
 
 
+_DNS_FALLBACKS = {
+    "wbbb1.com": ("104.18.35.15", "172.64.152.241"),
+    "v.wbbb1.com": ("172.66.44.211", "172.66.47.45"),
+    "www.wbbb1.com": ("104.21.71.249", "172.67.172.155"),
+}
+
+
+def _cdn_adapter():
+    """Scope CDN routing to this Session; keep domain TLS SNI and verification."""
+    from requests.adapters import HTTPAdapter
+    from urllib3.connection import HTTPSConnection
+    from urllib3.connectionpool import HTTPSConnectionPool
+    from urllib3.util.connection import create_connection
+
+    class CDNConnection(HTTPSConnection):
+        def _new_conn(self):
+            for ip in _DNS_FALLBACKS.get(self.host, ()):
+                try:
+                    return create_connection(
+                        (ip, self.port), self.timeout,
+                        source_address=self.source_address,
+                        socket_options=self.socket_options,
+                    )
+                except OSError:
+                    continue
+            return super(CDNConnection, self)._new_conn()
+
+    class CDNPool(HTTPSConnectionPool):
+        ConnectionCls = CDNConnection
+
+    class CDNAdapter(HTTPAdapter):
+        def init_poolmanager(self, *args, **kwargs):
+            super(CDNAdapter, self).init_poolmanager(*args, **kwargs)
+            self.poolmanager.pool_classes_by_scheme = dict(
+                self.poolmanager.pool_classes_by_scheme, https=CDNPool
+            )
+
+    return CDNAdapter(max_retries=0)
+
+
 class Spider(BaseSpider):
     HOST = "https://wbbb1.com"
+    DEFAULT_HOSTS = (
+        "https://wbbb1.com",
+        "https://v.wbbb1.com",
+        "https://www.wbbb1.com",
+    )
     PHOST = "xn--qvr2v.850088.xyz"
     PROXY = "https://py.fzcrym.link:1314"
     IMG_P = PROXY + "/wbb_img?u="
@@ -41,15 +86,41 @@ class Spider(BaseSpider):
     def init(self, extend=""):
         self.filters_cache = {}
         self.last_req = 0.0
-        self.gap = 0.6
+        self.gap = 0.15
+        if isinstance(extend, dict):
+            config = extend
+        else:
+            try:
+                config = json.loads(extend) if extend else {}
+            except Exception:
+                config = {}
+        configured = config.get("hosts") or []
+        if isinstance(configured, str):
+            configured = [x.strip() for x in configured.split(",") if x.strip()]
+        if not isinstance(configured, (list, tuple)):
+            configured = []
+        primary = config.get("host") or config.get("site")
+        candidates = ([primary] if primary else []) + list(configured)
+        candidates.extend(self.DEFAULT_HOSTS)
+        self.hosts = []
+        for item in candidates:
+            item = str(item or "").strip().rstrip("/")
+            if item and not item.startswith(("http://", "https://")):
+                item = "https://" + item
+            if item.startswith(("http://", "https://")) and item not in self.hosts:
+                self.hosts.append(item)
+        self.HOST = self.hosts[0] if self.hosts else self.DEFAULT_HOSTS[0]
+        self._home_html = None
         self.sess = requests.Session() if requests else None
         if self.sess:
+            self.sess.trust_env = False
+            for host in _DNS_FALLBACKS:
+                self.sess.mount("https://" + host + "/", _cdn_adapter())
             self.sess.headers.update({
                 "User-Agent": self.UA,
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 "Accept-Language": "zh-CN,zh;q=0.9",
             })
-        self.fetch(self.HOST + "/")
         return self
 
     def getName(self):
@@ -72,28 +143,40 @@ class Spider(BaseSpider):
         self.last_req = time.time()
 
     def fetch(self, url, ref=None, tries=5, need=None):
-        h = {"Referer": ref or (self.HOST + "/")}
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return ""
+        ref_parts = urllib.parse.urlsplit(ref or (self.HOST + "/"))
         last = ""
-        for i in range(tries):
+        # One bounded attempt per published node; a dead primary must not hold
+        # TVBox on the loading screen for five 25-second retries.
+        sites = [self.HOST] + [s for s in self.hosts if s != self.HOST]
+        for site in sites:
+            base = urllib.parse.urlsplit(site)
+            target = urllib.parse.urlunsplit(parsed._replace(
+                scheme=base.scheme, netloc=base.netloc
+            ))
+            referer = urllib.parse.urlunsplit(ref_parts._replace(
+                scheme=base.scheme, netloc=base.netloc
+            )) if ref_parts.netloc else site + "/"
+            h = {"Referer": referer}
             self._throttle()
-            code = 0
             try:
                 if self.sess:
-                    r = self.sess.get(url, headers=h, timeout=25)
+                    r = self.sess.get(target, headers=h, timeout=(2.5, 4))
                     code, last = r.status_code, r.text
                 else:
                     hh = dict(h)
                     hh["User-Agent"] = self.UA
-                    rq = urllib.request.Request(url, headers=hh)
-                    rs = urllib.request.urlopen(rq, timeout=25)
-                    code, last = rs.getcode(), rs.read().decode("utf-8", "ignore")
-                if code == 200 and (need is None or need in last or len(last) > 20000):
-                    return last
+                    rq = urllib.request.Request(target, headers=hh)
+                    with urllib.request.urlopen(rq, timeout=6.5) as rs:
+                        code, last = rs.getcode(), rs.read().decode("utf-8", "ignore")
             except Exception:
-                pass
-            # 429/403 是频率限制，退避后重放（同一 URL 二次请求即通）
-            time.sleep(1.2 * (i + 1) if code in (403, 429) else 0.4)
-        return last
+                continue
+            if code == 200 and (need is None or need in last):
+                self.HOST = site
+                return last
+        return ""
 
     def post(self, url, data, ref=None):
         h = {"User-Agent": self.UA, "Referer": ref or (self.HOST + "/"),
@@ -220,17 +303,13 @@ class Spider(BaseSpider):
 
     def homeContent(self, filter):
         cls = [{"type_id": t, "type_name": n} for t, n in self.CATES]
-        flt = {}
-        if filter:
-            for t, _ in self.CATES:
-                f = self.get_filters(t)
-                if f:
-                    flt[t] = f
-        html = self.fetch(self.HOST + "/", need="module-item")
-        return {"class": cls, "filters": flt, "list": self.parse_cards(html)}
+        self._home_html = self.fetch(self.HOST + "/", need="module-item")
+        return {"class": cls, "filters": {}, "list": self.parse_cards(self._home_html)}
 
     def homeVideoContent(self):
-        return {"list": self.parse_cards(self.fetch(self.HOST + "/", need="module-item"))}
+        if self._home_html is None:
+            self._home_html = self.fetch(self.HOST + "/", need="module-item")
+        return {"list": self.parse_cards(self._home_html)}
 
     def categoryContent(self, tid, pg, filter, extend):
         pg = max(int(pg or 1), 1)
