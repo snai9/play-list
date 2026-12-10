@@ -37,18 +37,6 @@
             "api": "./脚本/大师兄影视_测试.py"
         },
         {
-            "key": "manual_test_kankanya",
-            "name": "看看鸭（测试）",
-            "type": 3,
-            "api": "./脚本/看看鸭.py",
-            "searchable": 1,
-            "quickSearch": 1,
-            "filterable": 1,
-            "ext": {
-                "host": "https://www.kankanya.me"
-            }
-        },
-        {
             "key": "manual_test_wbbb1",
             "name": "歪比巴卜（测试）",
             "type": 3,
@@ -72,28 +60,10 @@
             "api": "./脚本/分享者小苹果.py"
         },
         {
-            "key": "wzxxcz_2e6b461af534",
-            "name": "影探聚合",
+            "key": "wzxxcz_d57830bd980b",
+            "name": "河豚1",
             "type": 3,
-            "api": "./脚本/影探聚合.py"
-        },
-        {
-            "key": "wzxxcz_b8e9eee764e4",
-            "name": "看剧AI19",
-            "type": 3,
-            "api": "./脚本/看剧AI19.py"
-        },
-        {
-            "key": "wzxxcz_88e47b655247",
-            "name": "OK看剧网",
-            "type": 3,
-            "api": "./脚本/OK看剧网.py"
-        },
-        {
-            "key": "wzxxcz_debace9449e1",
-            "name": "洛雪TV",
-            "type": 3,
-            "api": "./脚本/洛雪TV.py"
+            "api": "./脚本/河豚1.py"
         },
         {
             "key": "wzxxcz_1701585ea278",
@@ -102,10 +72,34 @@
             "api": "./脚本/河豚.py"
         },
         {
+            "key": "wzxxcz_88e47b655247",
+            "name": "OK看剧网",
+            "type": 3,
+            "api": "./脚本/OK看剧网.py"
+        },
+        {
             "key": "wzxxcz_1f4d051b258c",
             "name": "懂片",
             "type": 3,
             "api": "./脚本/懂片.py"
+        },
+        {
+            "key": "wzxxcz_74736a7fce26",
+            "name": "MiaoKan4K",
+            "type": 3,
+            "api": "./脚本/MiaoKan4K.py"
+        },
+        {
+            "key": "wzxxcz_bbed5965d583",
+            "name": "多多影视",
+            "type": 3,
+            "api": "./脚本/多多影视.py"
+        },
+        {
+            "key": "wzxxcz_2e6b461af534",
+            "name": "影探聚合",
+            "type": 3,
+            "api": "./脚本/影探聚合.py"
         },
         {
             "key": "wzxxcz_217794c4c451",
