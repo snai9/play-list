@@ -45,12 +45,7 @@
             "filterable": 1,
             "api": "./脚本/歪比巴卜.py",
             "ext": {
-                "host": "https://wbbb1.com",
-                "hosts": [
-                    "https://wbbb1.com",
-                    "https://v.wbbb1.com",
-                    "https://www.wbbb1.com"
-                ]
+                "host": "https://wbbb1.com"
             }
         },
         {
