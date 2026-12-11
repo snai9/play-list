@@ -111,11 +111,28 @@ class Spider(BaseSpider):
                 self.hosts.append(item)
         self.HOST = self.hosts[0] if self.hosts else self.DEFAULT_HOSTS[0]
         self._home_html = None
+        # The published site certificate is expired. Scope compatibility to
+        # website requests; parser and media requests retain TLS verification.
+        self.site_verify = config.get("verify") is True
         self.sess = requests.Session() if requests else None
         if self.sess:
-            self.sess.trust_env = False
-            for host in _DNS_FALLBACKS:
-                self.sess.mount("https://" + host + "/", _cdn_adapter())
+            # Let the runtime's configured HTTP(S) proxy and regular DNS path
+            # work like the user's browser. A fixed CDN IP and disabled proxy
+            # can put automated playback requests on a different route.
+            self.sess.trust_env = True
+            proxy = config.get("proxy")
+            if isinstance(proxy, str) and proxy.strip():
+                self.sess.proxies.update({"http": proxy.strip(), "https": proxy.strip()})
+            elif isinstance(proxy, dict):
+                configured_proxies = {
+                    scheme: value.strip()
+                    for scheme, value in proxy.items()
+                    if scheme in ("http", "https") and isinstance(value, str) and value.strip()
+                }
+                self.sess.proxies.update(configured_proxies)
+            if config.get("dns_fallback"):
+                for host in _DNS_FALLBACKS:
+                    self.sess.mount("https://" + host + "/", _cdn_adapter())
             self.sess.headers.update({
                 "User-Agent": self.UA,
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -163,7 +180,11 @@ class Spider(BaseSpider):
             self._throttle()
             try:
                 if self.sess:
-                    r = self.sess.get(target, headers=h, timeout=(2.5, 4))
+                    r = self.sess.get(target, headers=h, timeout=(2.5, 4), verify=self.site_verify)
+                    if self._needs_slider(r.text):
+                        r = self._verify_slider(target, r.text)
+                        if r is None or self._needs_slider(r.text):
+                            return ""
                     code, last = r.status_code, r.text
                 else:
                     hh = dict(h)
@@ -177,6 +198,39 @@ class Spider(BaseSpider):
                 self.HOST = site
                 return last
         return ""
+
+    @staticmethod
+    def _needs_slider(html):
+        return "滑动验证" in html and "/huadong_" in html
+
+    def _verify_slider(self, page_url, html):
+        # Reuse the same session for the script, verification, and page reload.
+        script = re.search(r'<script[^>]+src=["\'](/huadong_[^"\']+)["\']', html)
+        if not script:
+            return None
+        headers = {"Referer": page_url}
+        script_url = urllib.parse.urljoin(page_url, script.group(1))
+        self._throttle()
+        response = self.sess.get(script_url, headers=headers, timeout=(2.5, 4), verify=self.site_verify)
+        if response.status_code != 200:
+            return None
+        js = response.text
+        key = re.search(r'\bkey="([a-f0-9]{32})"', js)
+        value = re.search(r'\bvalue="([a-f0-9]{32})"', js)
+        endpoint = re.search(r'c\.get\("(/[^"?]+_yanzheng_huadong\.php\?type=[a-f0-9]+)&key=', js)
+        if not (key and value and endpoint):
+            return None
+        # This site's script concatenates each character's code + 1, then MD5s it.
+        encoded = "".join(str(ord(char) + 1) for char in value.group(1))
+        answer = hashlib.md5(encoded.encode("ascii")).hexdigest()
+        verify_url = urllib.parse.urljoin(page_url, endpoint.group(1))
+        verify_url += "&key=" + key.group(1) + "&value=" + answer
+        self._throttle()
+        response = self.sess.get(verify_url, headers=headers, timeout=(2.5, 4), verify=self.site_verify)
+        if response.status_code != 200:
+            return None
+        self._throttle()
+        return self.sess.get(page_url, headers=headers, timeout=(2.5, 4), verify=self.site_verify)
 
     def post(self, url, data, ref=None):
         h = {"User-Agent": self.UA, "Referer": ref or (self.HOST + "/"),
@@ -579,17 +633,13 @@ class Spider(BaseSpider):
         page = pid if pid.startswith("http") else self.fix_url(pid)
         ref = re.sub(r"/vplay/(\d+)-.*", r"/detail/\1.html", page)
         pj = None
-        for rnd in range(3):
-            html = self.fetch(page, ref, tries=6, need="player_aaaa")
-            m = re.search(r'var player_aaaa\s*=\s*(\{.*?\})\s*</script>', html, re.S)
-            if m:
-                try:
-                    pj = json.loads(m.group(1))
-                    break
-                except Exception:
-                    pj = None
-            self.fetch(ref, self.HOST + "/", tries=2)
-            time.sleep(1.0 + rnd)
+        html = self.fetch(page, ref, need="player_aaaa")
+        m = re.search(r'var\s+player_aaaa\s*=\s*(\{.*?\})\s*;?\s*</script>', html, re.S)
+        if m:
+            try:
+                pj = json.loads(m.group(1))
+            except ValueError:
+                pj = None
         if not pj:
             return {"parse": 1, "playUrl": "", "url": page, "header": json.dumps(hdr)}
         raw = pj.get("url") or ""
@@ -605,8 +655,12 @@ class Spider(BaseSpider):
             return {"parse": 0, "playUrl": "", "url": raw, "header": json.dumps(hdr)}
         real, _ = self.resolve(raw)
         if real and real.startswith("http"):
+            media_headers = {"User-Agent": self.UA}
+            media_host = (urllib.parse.urlsplit(real).hostname or "").lower()
+            if media_host != "douyinvod.com" and not media_host.endswith(".douyinvod.com"):
+                media_headers["Referer"] = "https://%s/" % self.PHOST
             return {"parse": 0, "playUrl": "", "url": real,
-                    "header": json.dumps({"User-Agent": self.UA, "Referer": "https://%s/" % self.PHOST})}
+                    "header": json.dumps(media_headers)}
         return {"parse": 1, "playUrl": "", "url": page, "header": json.dumps(hdr)}
 
     def localProxy(self, param):
