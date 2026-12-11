@@ -45,7 +45,14 @@
             "quickSearch": 1,
             "filterable": 1,
             "ext": {
-                "host": "https://www.kankanya.me"
+                "host": "https://www.kankanya.pro",
+                "hosts": [
+                    "https://www.kankanya.fun",
+                    "https://www.kankanya.me",
+                    "https://www.kankanya.tv",
+                    "https://www.kankanya.la",
+                    "https://www.kankanya.art"
+                ]
             }
         },
         {
