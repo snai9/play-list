@@ -642,24 +642,48 @@ class Spider:
         if blob:
             final = self._api_url(blob, url)
             if final:
+                # Route HLS through this spider so a transient CDN failure on
+                # one segment can be retried without restarting playback.
+                if ".m3u8" in final.lower():
+                    return {"parse": 0,
+                            "url": "proxy://do=py&type=m3u8&url=" + _q(final),
+                            "header": {}}
                 return {"parse": 0, "url": final, "header": dict(self.header)}
         return {"parse": 1, "url": url, "header": dict(self.header)}
 
     def localProxy(self, param):
-        u = param.get("url", "") if isinstance(param, dict) else ""
+        p = param if isinstance(param, dict) else {}
+        u = p.get("url", "")
+        kind = p.get("type", "ts")
         if not u:
             return [403, "text/plain", b"", None]
         h = dict(self.header)
-        if self.s is not None:
+        last = None
+        for attempt in range(3):
             try:
-                r = self.s.get(u, headers=h, timeout=15)
-                return [200, r.headers.get("Content-Type", "application/octet-stream"), r.content, None]
-            except Exception:
-                pass
-        try:
-            import urllib.request
-            req = urllib.request.Request(u, headers=h)
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                return [200, resp.headers.get("Content-Type", "application/octet-stream"), resp.read(), None]
-        except Exception:
-            return [403, "text/plain", b"", None]
+                if self.s is not None:
+                    r = self.s.get(u, headers=h, timeout=(4, 12))
+                    if r.status_code >= 400:
+                        raise IOError("upstream status %s" % r.status_code)
+                    body = r.content
+                    ctype = r.headers.get("Content-Type", "application/octet-stream")
+                else:
+                    import urllib.request
+                    req = urllib.request.Request(u, headers=h)
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        body, ctype = resp.read(), resp.headers.get("Content-Type", "application/octet-stream")
+                if kind == "m3u8":
+                    from urllib.parse import urljoin
+                    lines = []
+                    for line in body.decode("utf-8", "ignore").splitlines():
+                        s = line.strip()
+                        if s and not s.startswith("#"):
+                            s = "/proxy?do=py&type=ts&url=" + _q(urljoin(u, s))
+                        lines.append(s)
+                    body = ("\n".join(lines) + "\n").encode("utf-8")
+                    ctype = "application/vnd.apple.mpegurl"
+                return [200, ctype, body, None]
+            except Exception as exc:
+                last = exc
+                time.sleep(0.25 * (attempt + 1))
+        return [502, "text/plain", ("upstream segment failed: %s" % last).encode("utf-8"), None]
