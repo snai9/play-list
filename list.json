@@ -62,6 +62,7 @@
             "searchable": 1,
             "quickSearch": 1,
             "filterable": 1,
+            "playerType": 1,
             "api": "./脚本/歪比巴卜.py",
             "ext": {
                 "host": "https://wbbb1.com",
