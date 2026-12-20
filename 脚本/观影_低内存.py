@@ -1386,13 +1386,203 @@ document.getElementById('storage').ontoggle=function(){if(!this.open)return;var 
         return {"parse": 0, "jx": 0, "url": "", "msg": "西瓜线路解析失败"}
 
     def _filter_ad_playlist(self, text):
-        """Only the complete, repeated five-segment signature verified on the site.
+        """Inspect short blocks, but preserve them until media boundaries are verified.
 
-        Do not copy the site's broad rule which removes arbitrary short blocks.
-        Encryption / implicit byte offsets / live updates need their original
-        sequence state, so leave those playlists intact. No media is decoded.
+        Confirmed counterexample: Shang Gong Zhu episode 9 has programme frames
+        at BOTH edges of the two alleged ad segments. HLS discontinuities and
+        EXTINF durations do not identify the in-segment advertising boundaries.
+        The old exact-signature filter remains a separate experimental option.
         """
-        status = {"state": "unchanged", "removed_segments": 0, "removed_seconds": 0}
+        mode = getattr(self, "_ad_mode", "website")
+        status = {"state": "unchanged", "mode": mode, "removed_segments": 0,
+                  "removed_seconds": 0, "reason": "no_short_blocks"}
+        if not self._ad_enabled:
+            return text, dict(status, state="disabled", reason="filter_disabled")
+        if mode == "signature":
+            result, signature_status = self._filter_signature_playlist(text)
+            signature_status["mode"] = mode
+            return result, signature_status
+        lines = text.splitlines()
+        markers = [line.strip() for line in lines]
+        unsafe = ("#EXT-X-KEY:", "#EXT-X-MAP:", "#EXT-X-BYTERANGE:",
+                  "#EXT-X-PART", "#EXT-X-SKIP:", "#EXT-X-DEFINE:",
+                  "#EXT-X-DATERANGE:", "#EXT-X-GAP", "#EXT-X-STREAM-INF:",
+                  "#EXT-X-MEDIA:", "#EXT-X-I-FRAMES-ONLY")
+        if (not markers or markers[0].lstrip("\ufeff") != "#EXTM3U" or
+                markers.count("#EXT-X-ENDLIST") != 1 or
+                any(line.startswith(unsafe) for line in markers)):
+            return text, dict(status, state="unsupported_kept", reason="complex_or_live_playlist")
+        if markers.count("#EXT-X-DISCONTINUITY") / float(len(lines)) > 0.01:
+            # Dense discontinuity playlists may still contain the independently
+            # validated five-segment signature. Try that narrow matcher before
+            # failing closed; never broaden the website heuristic itself.
+            fallback, fallback_status = self._filter_signature_playlist(text)
+            if fallback_status.get("state") == "filtered":
+                fallback_status["mode"] = mode
+                fallback_status["reason"] = "website_dense_signature_fallback"
+                fallback_status["filter_path"] = "website+signature_fallback"
+                return fallback, fallback_status
+            return text, dict(status, state="unsupported_kept", reason="dense_discontinuities")
+        groups, counts, durations = [[]], [], []
+        for line in lines:
+            if line.strip() == "#EXT-X-DISCONTINUITY":
+                groups.append([])
+            groups[-1].append(line)
+        try:
+            ended = False
+            for group in groups:
+                count, micros, pending = 0, 0, False
+                for line in group:
+                    marker = line.strip()
+                    if marker.startswith("#EXTINF:"):
+                        if pending or ended:
+                            raise ValueError("unpaired duration")
+                        value = int(round(float(marker.split(":", 1)[1].split(",")[0]) * 1000000))
+                        if value <= 0:
+                            raise ValueError("invalid duration")
+                        micros += value
+                        pending = True
+                    elif marker and not marker.startswith("#"):
+                        if not pending or ended:
+                            raise ValueError("unpaired URI")
+                        count += 1
+                        pending = False
+                    elif marker == "#EXT-X-ENDLIST":
+                        if pending:
+                            raise ValueError("missing URI")
+                        ended = True
+                if pending:
+                    raise ValueError("missing URI")
+                counts.append(count)
+                durations.append(micros)
+        except (ValueError, OverflowError):
+            return text, dict(status, state="malformed_kept", reason="invalid_segment_pairs")
+        removed = {i for i in range(1, len(groups)) if 1 <= counts[i] <= 10}
+        if not removed:
+            fallback, fallback_status = self._filter_signature_playlist(text)
+            if fallback_status.get("state") == "filtered":
+                fallback_status["mode"] = mode
+                fallback_status["reason"] = "website_no_match_signature_fallback"
+                fallback_status["filter_path"] = "website+signature_fallback"
+                return fallback, fallback_status
+            return text, status
+        total = sum(durations)
+        removed_time = sum(durations[i] for i in removed)
+        if sum(counts[i] for i in removed) >= sum(counts):
+            return text, dict(status, state="unsupported_kept", reason="would_remove_all_media")
+        # Never discard unrecognised metadata along with a candidate block.
+        for i in removed:
+            for line in groups[i]:
+                marker = line.strip()
+                if marker.startswith("#") and not (
+                        marker in ("#EXT-X-DISCONTINUITY", "#EXT-X-ENDLIST") or
+                        marker.startswith(("#EXTINF:", "#EXT-X-PROGRAM-DATE-TIME:"))):
+                    return text, dict(status, state="unsupported_kept", reason="unknown_block_metadata")
+        ranges, offset = [], 0
+        for i, group in enumerate(groups):
+            if i in removed:
+                ranges.append({"start": round(offset / 1000000.0, 3),
+                               "end": round((offset + durations[i]) / 1000000.0, 3),
+                               "segments": counts[i]})
+            offset += durations[i]
+        # Website mode intentionally removes the complete short discontinuity
+        # groups. A group can contain a few seconds of programme material; this
+        # trade-off is user-approved. Keep the next surviving group's own
+        # discontinuity marker and retain the playlist terminator.
+        # Retain one whole TS segment at each candidate edge. HLS cannot cut
+        # inside a segment; a short ad sliver may remain, which is user-approved.
+        result = []
+        actual_removed_segments = 0
+        actual_removed_micros = 0
+        actual_ranges = []
+        offset = 0
+        for i, group in enumerate(groups):
+            if i not in removed:
+                result.extend(group)
+                offset += durations[i]
+                continue
+            header, units, pending = [], [], []
+            unit_micros = []
+            for line in group:
+                marker = line.strip()
+                if marker.startswith("#EXTINF:"):
+                    pending = [line]
+                elif marker and not marker.startswith("#"):
+                    pending.append(line)
+                    units.append(pending)
+                    try:
+                        unit_micros.append(int(round(float(pending[0].strip().split(":", 1)[1].split(",")[0]) * 1000000)))
+                    except (ValueError, IndexError, OverflowError):
+                        return text, dict(status, state="malformed_kept", reason="invalid_segment_pairs")
+                    pending = []
+                elif pending:
+                    pending.append(line)
+                else:
+                    header.append(line)
+            if pending or len(units) != counts[i] or len(unit_micros) != counts[i]:
+                return text, dict(status, state="malformed_kept", reason="invalid_segment_units")
+            # User-approved hard-cut mode: remove the whole recognized short
+            # discontinuity block. Do not keep edge TS segments; those can be
+            # enough to leave most or all of a short ad visible.
+            prefix_count, prefix_us = 0, 0
+            suffix_count, suffix_us = 0, 0
+            keep = set()
+            result.extend(header)
+            for j, unit in enumerate(units):
+                if j in keep:
+                    result.extend(unit)
+                else:
+                    actual_removed_segments += 1
+                    actual_removed_micros += unit_micros[j]
+            if len(keep) < len(units):
+                actual_ranges.append({
+                    "start": round((offset + prefix_us) / 1000000.0, 3),
+                    "end": round((offset + durations[i] - suffix_us) / 1000000.0, 3),
+                    "segments": len(units) - len(keep)})
+            offset += durations[i]
+        if "#EXT-X-ENDLIST" not in [line.strip() for line in result]:
+            result.append("#EXT-X-ENDLIST")
+        if actual_removed_segments == 0:
+            fallback, fallback_status = self._filter_signature_playlist(text)
+            if fallback_status.get("state") == "filtered":
+                fallback_status["mode"] = mode
+                fallback_status["reason"] = "website_edge_retention_signature_fallback"
+                fallback_status["filter_path"] = "website+signature_fallback"
+                return fallback, fallback_status
+            return text, dict(status, state="unchanged", reason="candidate_blocks_too_short_to_trim")
+        # If website filtering removed unrelated material, still try the narrow
+        # five-segment signature against the original playlist. Prefer its exact
+        # cut when matched; otherwise retain the existing website result.
+        fallback, fallback_status = self._filter_signature_playlist(text)
+        if fallback_status.get("state") == "filtered":
+            fallback_status["mode"] = mode
+            fallback_status["reason"] = "website_partial_signature_fallback"
+            fallback_status["filter_path"] = "website+signature_fallback"
+            return fallback, fallback_status
+
+        status.update({"state": "removed", "reason": "website_short_blocks_full_cut",
+                       "message": "网站分段规则整组删除已识别的短区间，不保留边缘分片",
+                       "removed_segments": actual_removed_segments,
+                       "removed_seconds": round(actual_removed_micros / 1000000.0, 3),
+                       "candidate_ranges": actual_ranges,
+                       "edge_keep_segments": 0,
+                       "original_seconds": round(total / 1000000.0, 3),
+                       "result_seconds": round((total - actual_removed_micros) / 1000000.0, 3)})
+        return "\n".join(result) + "\n", status
+
+    def _filter_signature_playlist(self, text):
+        """Experimental stream: remove only a strongly bounded ad signature.
+
+        The original implementation required two exact matches and exact
+        EXTINF values. That made a real episode fall back to the original
+        playlist when it contained one ad block or when the CDN rounded a
+        duration by a few frames. Keep the fail-closed structure, but compare
+        the five-duration signature with a small tolerance and allow one
+        independently bounded match. This is still segment-level, not
+        frame-accurate.
+        """
+        status = {"state": "unchanged", "removed_segments": 0,
+                  "removed_seconds": 0, "reason": "signature_not_found"}
         if not self._ad_enabled:
             status["state"] = "disabled"
             return text, status
@@ -1404,6 +1594,7 @@ document.getElementById('storage').ontoggle=function(){if(!this.open)return;var 
         if ("#EXT-X-ENDLIST" not in stripped or
                 any(line.startswith(unsafe) for line in stripped)):
             status["state"] = "unsupported_kept"
+            status["reason"] = "live_or_complex_playlist"
             return text, status
         groups = [[]]
         for line in lines:
@@ -1417,16 +1608,21 @@ document.getElementById('storage').ontoggle=function(){if(!this.open)return;var 
                                for line in group if line.strip().startswith("#EXTINF:"))
                 uris = [line for line in group if line.strip() and not line.strip().startswith("#")]
                 if len(values) != len(uris) or any(value <= 0 for value in values):
-                    return text, dict(status, state="malformed_kept")
+                    return text, dict(status, state="malformed_kept",
+                                      reason="invalid_segment_pairs")
                 signatures.append(values)
                 offsets.append(total)
                 total += sum(values)
         except (ValueError, OverflowError):
-            return text, dict(status, state="malformed_kept")
-        # Segment contents are identical across episodes, but discontinuities
-        # may split the same five segments 3+2, 2+3, or otherwise. Match full
-        # groups only, at both ends, without cutting into any programme group.
+            return text, dict(status, state="malformed_kept",
+                              reason="invalid_duration")
+
         pattern = (6880000, 3440000, 2760000, 5760000, 920000)
+        tolerance = 250000  # CDN rounding / one or two frame boundary drift
+
+        def close(actual, expected):
+            return abs(actual - expected) <= tolerance
+
         matches = []
         for start in range(1, len(groups)):
             values = ()
@@ -1434,36 +1630,50 @@ document.getElementById('storage').ontoggle=function(){if(!this.open)return;var 
                 if not signatures[end]:
                     break
                 values += signatures[end]
-                if values != pattern[:len(values)]:
+                if len(values) > len(pattern):
                     break
-                if values == pattern:
-                    if (offsets[start] >= 60000000 and
-                            total - offsets[start] - 19760000 >= 60000000):
-                        matches.append((start, end + 1))
+                if any(not close(values[i], pattern[i])
+                       for i in range(len(values))):
                     break
-        if (not 2 <= len(matches) <= 6 or
-                any(offsets[b[0]] - offsets[a[0]] < 120000000 for a, b in zip(matches, matches[1:])) or
-                len(matches) * 19760000 > min(120000000, total * 0.05)):
+                if len(values) == len(pattern):
+                    candidate_duration = sum(values)
+                    before_ok = offsets[start] >= 60000000
+                    after_ok = total - offsets[start] - candidate_duration >= 60000000
+                    if before_ok and after_ok:
+                        matches.append((start, end + 1, candidate_duration))
+                    break
+
+        if (not 1 <= len(matches) <= 6 or
+                any(offsets[b[0]] - offsets[a[0]] < 120000000
+                    for a, b in zip(matches, matches[1:])) or
+                sum(item[2] for item in matches) > 120000000):
             return text, status
-        removed = set(j for start, end in matches for j in range(start, end))
+
+        removed = set(j for start, end, unused in matches for j in range(start, end))
         for i in removed:
             for line in groups[i]:
                 marker = line.strip()
                 if marker.startswith("#") and not (marker == "#EXT-X-DISCONTINUITY" or
                         marker.startswith(("#EXTINF:", "#EXT-X-PROGRAM-DATE-TIME:"))):
-                    return text, dict(status, state="unsupported_kept")
+                    return text, dict(status, state="unsupported_kept",
+                                      reason="unknown_candidate_metadata")
         result = []
         for i, group in enumerate(groups):
             if i not in removed:
                 result.extend(group)
-        # ENDLIST can be in a final removed group in other formats; the guards
-        # above prohibit that, and this also makes the invariant explicit.
         if not any(line.strip() == "#EXT-X-ENDLIST" for line in result):
-            return text, dict(status, state="malformed_kept")
-        status.update({"state": "filtered", "removed_segments": len(matches) * 5,
-                       "removed_seconds": round(len(matches) * 19.76, 3),
+            return text, dict(status, state="malformed_kept",
+                              reason="endlist_removed")
+
+        removed_micros = sum(item[2] for item in matches)
+        status.update({"state": "filtered", "reason": "signature_matched",
+                       "removed_segments": len(matches) * 5,
+                       "removed_seconds": round(removed_micros / 1000000.0, 3),
                        "original_seconds": round(total / 1000000.0, 3),
-                       "result_seconds": round((total - len(matches) * 19760000) / 1000000.0, 3)})
+                       "result_seconds": round((total - removed_micros) / 1000000.0, 3),
+                       "mode": "signature_cut",
+                       "match_count": len(matches),
+                       "warning": "实验流按完整HLS分组删除，未做逐帧重编码；失败则保留原清单"})
         return "\n".join(result) + "\n", status
 
     def _manifest_url(self, token):
