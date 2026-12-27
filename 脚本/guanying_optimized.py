@@ -136,7 +136,7 @@ class Spider(Spider):
         self._media_lock = threading.RLock()
         self._media = {}
         # Bound simultaneous full-segment buffers to cap player-prefetch peaks.
-        self._media_fetch_slots = threading.BoundedSemaphore(3)
+        self._media_fetch_slots = threading.BoundedSemaphore(2)
         self.MEDIA_CACHE_SECONDS = 3600
         # A diagnostic VOD playlist may contain hundreds of TS segments.
         # Keep enough bounded proxy tokens for the entire 692-segment fixture.
