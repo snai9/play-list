@@ -4,7 +4,7 @@
 观影。仅显示西瓜线路，登录信息保存在电视应用的私有目录。
 未配置登录时在电视弹窗输入，也可通过本机 9978 代理表单填写。
 """
-import re, json, base64, requests, time
+import re, json, base64, requests, time, math
 import hmac
 import os
 import sys
@@ -96,9 +96,29 @@ class Spider(Spider):
         self._pair_blocked_until = 0
         self._auth_path = self._private_auth_path()
         self._ad_enabled = True
+        self._ad_mode = "website"
+        self._force_ad_filter_settings = False
+        self._forced_ad_filter_settings = None
+        self._diagnostic_url = ""
+        self._diagnostic_label = ""
+        self._diagnostic_status = {"state": "not_configured", "attempts": 0}
         self._ad_status = {"state": "idle"}
         self._manifest_lock = threading.RLock()
         self._manifests = {}
+        # Real media requests traverse the source proxy. This stage is
+        # byte-preserving until decoder/PTS/encoder validation authorizes a cut.
+        self._media_lock = threading.RLock()
+        self._media = {}
+        # Bound simultaneous full-segment buffers to cap player-prefetch peaks.
+        self._media_fetch_slots = threading.BoundedSemaphore(2)
+        self.MEDIA_CACHE_SECONDS = 300
+        # A diagnostic VOD playlist may contain hundreds of TS segments.
+        # Keep enough bounded proxy tokens for the entire 692-segment fixture.
+        self.MEDIA_TOKEN_LIMIT = 1024
+        self.MEDIA_MAX_BYTES = 8 * 1024 * 1024
+        # Passive MPEG-TS/PES/PTS probe. It observes the exact bytes that are
+        # returned to the player and never changes the passthrough payload.
+        self.MEDIA_PROBE_MAX_PTS = 128
 
         self.session = requests.Session()
         self.session.verify = False
@@ -116,7 +136,14 @@ class Spider(Spider):
                 self.username = cfg.get("username", "")
                 self.password = cfg.get("password", "")
                 raw_cookie = cfg.get("cookie", "")
+                self._diagnostic_url = str(cfg.get("diagnostic_url") or "")
+                self._diagnostic_label = str(cfg.get("diagnostic_label") or "")[:80]
                 self._ad_enabled = cfg.get("filter_ads", True) not in (False, 0, "false")
+                if cfg.get("ad_filter_mode") in ("website", "signature"):
+                    self._ad_mode = cfg["ad_filter_mode"]
+                self._force_ad_filter_settings = cfg.get("force_ad_filter_settings") is True
+                if self._force_ad_filter_settings:
+                    self._forced_ad_filter_settings = (self._ad_enabled, self._ad_mode)
                 h = cfg.get("hosts", [])
                 if isinstance(h, str):
                     extra_hosts = [x.strip().rstrip("/") for x in h.split(",") if x.strip()]
@@ -138,18 +165,23 @@ class Spider(Spider):
         self.session.headers.update({"Referer": self.host + "/"})
         try:
             with open(self._playback_settings_path(), "r", encoding="utf-8") as stream:
-                self._ad_enabled = json.load(stream).get("filter_ads", self._ad_enabled) is not False
+                playback = json.load(stream)
+                self._ad_enabled = playback.get("filter_ads", self._ad_enabled) not in (False, 0, "false")
+                if playback.get("ad_filter_mode") in ("website", "signature"):
+                    self._ad_mode = playback["ad_filter_mode"]
         except (OSError, ValueError, AttributeError):
             pass
+        if self._forced_ad_filter_settings is not None:
+            self._ad_enabled, self._ad_mode = self._forced_ad_filter_settings
         self._prepare_wallpaper_cache()
         return True
 
     def _prepare_wallpaper_cache(self):
-        """Downsample only the client's cached wallpaper, before another page opens.
+        """Downsample the client's cached wallpaper before another page opens.
 
-        A smaller downloaded wallpaper can still be enlarged by the client when
-        it builds its snapshot. Bound the actual snapshot which createFromPath
-        decodes on each new Activity. Keep the original intact on every failure.
+        Keep this deliberately small: the client may decode the image again while
+        inflating a new Activity. A 320x180 JPEG bounds that transient bitmap to
+        about 225 KiB in ARGB_8888, while the original stays intact on failure.
         """
         with self._wallpaper_lock:
             now = time.monotonic()
@@ -174,12 +206,12 @@ class Spider(Spider):
                 if width <= 0 or height <= 0:
                     self._wallpaper_status = {"state": "unreadable_kept"}
                     return
-                if width <= 640 and height <= 360:
+                if width <= 320 and height <= 180:
                     if self._wallpaper_status.get("state") != "resized":
                         self._wallpaper_status = {"state": "within_limit", "width": width, "height": height}
                     return
                 sample = 1
-                while width / sample > 640 or height / sample > 360:
+                while width / sample > 320 or height / sample > 180:
                     sample *= 2
                 options = options_class()
                 options.inSampleSize = sample
@@ -188,7 +220,7 @@ class Spider(Spider):
                 if bitmap is None:
                     raise ValueError("背景缓存缩图失败")
                 small_width, small_height = int(bitmap.getWidth()), int(bitmap.getHeight())
-                if small_width > 640 or small_height > 360:
+                if small_width > 320 or small_height > 180:
                     raise ValueError("背景缓存尺寸仍然过大")
                 temporary = path + ".guanying-small.tmp"
                 stream = jclass("java.io.FileOutputStream")(temporary)
@@ -242,7 +274,9 @@ class Spider(Spider):
     def _playback_settings_path(self):
         return os.path.join(os.path.dirname(self._auth_path), "playback.json") if self._auth_path else ""
 
-    def _save_ad_setting(self, enabled):
+    def _save_ad_setting(self, enabled, mode="website"):
+        if mode not in ("website", "signature"):
+            raise ValueError("不支持的广告过滤模式")
         path = self._playback_settings_path()
         if not path:
             raise OSError("应用私有存储不可用")
@@ -251,13 +285,20 @@ class Spider(Spider):
             temporary = path + ".tmp"
             try:
                 with open(temporary, "w", encoding="utf-8") as stream:
-                    json.dump({"filter_ads": bool(enabled)}, stream)
+                    json.dump({"filter_ads": bool(enabled), "ad_filter_mode": mode}, stream)
                 os.replace(temporary, path)
             finally:
                 if os.path.exists(temporary):
                     os.remove(temporary)
-            self._ad_enabled = bool(enabled)
-        return "广告过滤已" + ("开启" if enabled else "关闭") + "，请重新打开剧集生效"
+            with self._manifest_lock:
+                self._ad_enabled = bool(enabled)
+                self._ad_mode = mode
+                self._ad_status = {"state": "idle" if enabled else "disabled", "mode": mode}
+                for entry in self._manifests.values():
+                    entry.pop("body", None)
+                    entry.pop("status", None)
+                    entry.pop("filter_key", None)
+        return "广告过滤已" + ("开启" if enabled else "关闭") + "，请退出当前播放后重新打开剧集生效"
 
     def _ensure_session(self):
         with self._auth_lock:
@@ -426,7 +467,9 @@ class Spider(Spider):
             "verification": dict(self._verification),
             "login_qr": dict(self._login_qr_status),
             "filter_ads": self._ad_enabled,
+            "ad_filter_mode": self._ad_mode,
             "ad_filter": dict(self._ad_status),
+            "manifest_diagnostic": dict(self._diagnostic_status),
             "memory": self._memory_status(),
         }
 
@@ -618,6 +661,29 @@ class Spider(Spider):
             return False
 
     def localProxy(self, param):
+        """Never let an unexpected proxy exception escape into OK影视' HTTP bridge.
+
+        NanoHTTPD reports a null status when the callback fails before producing
+        a response; always return the documented three-item response tuple.
+        """
+        try:
+            response = self._localProxyImpl(param)
+        except Exception as exc:
+            self._ad_status = dict(getattr(self, "_ad_status", {}),
+                                   state="proxy_dispatch_error",
+                                   error=type(exc).__name__)
+            return [502, "text/plain; charset=utf-8", "播放代理内部错误"]
+        if (not isinstance(response, (list, tuple)) or len(response) != 3 or
+                not isinstance(response[0], int) or isinstance(response[0], bool) or
+                response[0] < 100 or response[0] > 599 or
+                not isinstance(response[1], str) or not response[1] or
+                response[2] is None):
+            self._ad_status = dict(getattr(self, "_ad_status", {}),
+                                   state="proxy_invalid_response")
+            return [502, "text/plain; charset=utf-8", "播放代理响应格式错误"]
+        return response
+
+    def _localProxyImpl(self, param):
         if isinstance(param, str):
             try:
                 param = json.loads(param)
@@ -630,6 +696,8 @@ class Spider(Spider):
         action = param.get("gy", "login")
         if action == "m3u8":
             return self._serve_manifest(str(param.get("id") or ""))
+        if action in ("ts", "media"):
+            return self._serve_media(str(param.get("id") or ""))
         if action == "status":
             return [200, "application/json; charset=utf-8", json.dumps(self._login_status(), ensure_ascii=False)]
         if action == "save":
@@ -653,7 +721,8 @@ class Spider(Spider):
                     return [403, "application/json", json.dumps({"ok": False, "message": "请填写电视登录窗口显示的六位配对码"}, ensure_ascii=False)]
                 self._pair_failures = 0
                 if values.get("operation") == "ad_filter":
-                    message = self._save_ad_setting(values.get("filter_ads") == "on")
+                    message = self._save_ad_setting(values.get("filter_ads") == "on",
+                                                    values.get("ad_filter_mode", "website"))
                 elif values.get("operation") == "clear":
                     message = self._clear_credentials()
                 else:
@@ -679,19 +748,22 @@ class Spider(Spider):
 <label>密码<input name="password" type="password" autocomplete="current-password"></label>
 <label>Cookie<textarea name="cookie" rows="5" autocomplete="off" placeholder="账号密码与 Cookie 二选一"></textarea></label>
 <button type="submit">保存到电视</button><button type="button" id="clear">清除电视上的登录信息</button>
-<label><input style="width:auto" type="checkbox" name="filter_ads" __AD_CHECKED__>过滤已识别的插播广告</label>
-<p>仅过滤确认过的独立广告分片，不确定的内容保留。重新打开剧集后生效。</p>
+<label><input style="width:auto" type="checkbox" name="filter_ads" __AD_CHECKED__>启用广告处理（关闭即原样播放）</label>
+<label>过滤模式<select name="ad_filter_mode"><option value="website" __AD_WEBSITE__>网站分段拦截（可能连带删除约8秒正片）</option><option value="signature" __AD_SIGNATURE__>五分片签名实验</option></select></label>
+<p>广告处理选项仍在手机端配对设置页保存到电视。网站模式按网站分段规则拦截，可能连带删除约8秒正片；五分片模式为实验项；关闭广告处理则原样播放。切换后退出播放并重新打开剧集生效。</p>
 <button type="button" id="ad-filter">保存广告过滤设置</button></form><p id="message" role="status"></p>
 <details id="storage"><summary>检查本机保存状态</summary><pre id="storage-result" style="white-space:pre-wrap;word-break:break-all"></pre></details>
 <script>var form=document.getElementById('login'),message=document.getElementById('message');
 function send(operation){var data=new URLSearchParams(new FormData(form));data.set('operation',operation);var url=new URL(location.href);url.searchParams.set('gy','save');message.textContent='正在保存';return fetch(url.toString(),{method:'POST',body:data,cache:'no-store',credentials:'omit'}).then(function(r){return r.json()}).then(function(result){message.textContent=result.message;if(result.ok&&operation!=='ad_filter')form.reset()}).catch(function(){message.textContent='无法连接电视，请确认观影已打开并重新打开本页'})}
 form.onsubmit=function(event){event.preventDefault();send('save')};document.getElementById('clear').onclick=function(){if(confirm('清除这台电视上保存的观影登录信息？'))send('clear')};
 document.getElementById('ad-filter').onclick=function(){send('ad_filter')};
-document.getElementById('storage').ontoggle=function(){if(!this.open)return;var output=document.getElementById('storage-result'),url=new URL(location.href);url.searchParams.set('gy','status');url.searchParams.set('_ts',Date.now());output.textContent='正在检查电视';fetch(url.toString(),{cache:'no-store',credentials:'omit'}).then(function(r){return r.json()}).then(function(s){output.textContent='保存位置：'+s.storage_path+String.fromCharCode(10)+'文件存在：'+(s.file_exists?'是':'否')+String.fromCharCode(10)+'文件可读：'+(s.file_readable?'是':'否')+String.fromCharCode(10)+'已保存 Cookie：'+(s.saved_cookie?'是':'否')+String.fromCharCode(10)+'已保存账号密码：'+(s.saved_account?'是':'否')+String.fromCharCode(10)+'登录信息已加载：'+(s.credentials_loaded?'是':'否')+String.fromCharCode(10)+'连接状态：'+(s.last_error||(s.session_ready?'已初始化':'尚未完成连接'))+String.fromCharCode(10)+'验证进度：'+JSON.stringify(s.verification)+String.fromCharCode(10)+'广告过滤：'+(s.filter_ads?'开启':'关闭')+String.fromCharCode(10)+JSON.stringify(s.ad_filter)}).catch(function(){output.textContent='读取失败，请确认观影已打开'})};</script></html>""".replace("__AD_CHECKED__", "checked" if self._ad_enabled else "")
+document.getElementById('storage').ontoggle=function(){if(!this.open)return;var output=document.getElementById('storage-result'),url=new URL(location.href);url.searchParams.set('gy','status');url.searchParams.set('_ts',Date.now());output.textContent='正在检查电视';fetch(url.toString(),{cache:'no-store',credentials:'omit'}).then(function(r){return r.json()}).then(function(s){output.textContent='保存位置：'+s.storage_path+String.fromCharCode(10)+'文件存在：'+(s.file_exists?'是':'否')+String.fromCharCode(10)+'文件可读：'+(s.file_readable?'是':'否')+String.fromCharCode(10)+'已保存 Cookie：'+(s.saved_cookie?'是':'否')+String.fromCharCode(10)+'已保存账号密码：'+(s.saved_account?'是':'否')+String.fromCharCode(10)+'登录信息已加载：'+(s.credentials_loaded?'是':'否')+String.fromCharCode(10)+'连接状态：'+(s.last_error||(s.session_ready?'已初始化':'尚未完成连接'))+String.fromCharCode(10)+'验证进度：'+JSON.stringify(s.verification)+String.fromCharCode(10)+'广告过滤：'+(s.filter_ads?'开启':'关闭')+String.fromCharCode(10)+JSON.stringify(s.ad_filter)}).catch(function(){output.textContent='读取失败，请确认观影已打开'})};</script></html>""".replace("__AD_CHECKED__", "checked" if self._ad_enabled else "").replace("__AD_WEBSITE__", "selected" if self._ad_mode == "website" else "").replace("__AD_SIGNATURE__", "selected" if self._ad_mode == "signature" else "")
 
     def destroy(self):
         with self._manifest_lock:
             self._manifests.clear()
+        with self._media_lock:
+            self._media.clear()
         try:
             self.session.close()
         except Exception:
@@ -1385,6 +1457,76 @@ document.getElementById('storage').ontoggle=function(){if(!this.open)return;var 
                     "header": {"User-Agent": self.ua, "Referer": referer}}
         return {"parse": 0, "jx": 0, "url": "", "msg": "西瓜线路解析失败"}
 
+    def _map_frame_candidate(self, candidate, frame_pts, tolerance=1e-6,
+                             audio_pts=None, idr_before=None,
+                             encoder_verified=False):
+        """Build the real-source media plan from decoder timestamps.
+
+        The old two-argument call remains a mapping-only result.  Supplying the
+        audio timeline and the preceding IDR advances it to the encoder gate,
+        but it still never serves media until an independently verified encoder
+        and TS muxer report success.
+        """
+        rejected = {"state": "rejected", "removed_segments": 0,
+                    "reason": "invalid_frame_candidate"}
+        if not isinstance(candidate, dict) or candidate.get("state") != "reference_match":
+            self._ad_status = dict(rejected, reason="no_accepted_candidate")
+            return self._ad_status
+        start, end = candidate.get("start"), candidate.get("end")
+        if (not isinstance(start, int) or isinstance(start, bool) or
+                not isinstance(end, int) or isinstance(end, bool) or
+                start < 0 or end <= start):
+            self._ad_status = dict(rejected, reason="invalid_frame_bounds")
+            return self._ad_status
+        if not isinstance(frame_pts, (list, tuple)) or end >= len(frame_pts):
+            self._ad_status = dict(rejected, reason="missing_terminal_pts")
+            return self._ad_status
+        pts = frame_pts[:end + 1]
+        if any(not isinstance(value, (int, float)) or isinstance(value, bool) or
+               not math.isfinite(value) for value in pts):
+            self._ad_status = dict(rejected, reason="invalid_pts")
+            return self._ad_status
+        if any(pts[i + 1] - pts[i] <= tolerance for i in range(len(pts) - 1)):
+            self._ad_status = dict(rejected, reason="non_monotonic_or_duplicate_pts")
+            return self._ad_status
+        if audio_pts is not None:
+            if (not isinstance(audio_pts, (list, tuple)) or not audio_pts or
+                    any(not isinstance(value, (int, float)) or isinstance(value, bool) or
+                        not math.isfinite(value) for value in audio_pts) or
+                    any(audio_pts[i + 1] - audio_pts[i] <= tolerance
+                        for i in range(len(audio_pts) - 1))):
+                self._ad_status = dict(rejected, reason="non_monotonic_audio_pts")
+                return self._ad_status
+            if audio_pts[0] > pts[start] + tolerance or audio_pts[-1] < pts[end] - tolerance:
+                self._ad_status = dict(rejected, reason="audio_does_not_cover_cut")
+                return self._ad_status
+        if idr_before is not None and (
+                not isinstance(idr_before, int) or isinstance(idr_before, bool) or
+                idr_before < 0 or idr_before > start):
+            self._ad_status = dict(rejected, reason="invalid_idr_boundary")
+            return self._ad_status
+        state = "mapped_candidate_kept"
+        reason = "mapped_pts_is_not_cut_authorization"
+        message = "帧指纹候选已映射到解码PTS；仍保留原片，尚未剪辑"
+        if audio_pts is not None:
+            state = "ready_for_encoder" if encoder_verified else "mapped_requires_encoder"
+            reason = ("encoder_verified_but_mux_and_playback_still_required"
+                      if encoder_verified else "decoder_pts_mapped_but_encoder_not_verified")
+            message = ("音视频时间轴已通过；等待已验证编码器、TS封装与播放回读"
+                       if not encoder_verified else
+                       "编码器已标记验证，但仍须完成TS封装和电视播放回读")
+        self._ad_status = {
+            "state": state, "removed_segments": 0,
+            "start_frame": start, "end_frame_exclusive": end,
+            "start_pts": float(pts[start]), "end_pts": float(pts[end]),
+            "duration": float(pts[end] - pts[start]),
+            "idr_before": idr_before,
+            "audio_checked": audio_pts is not None,
+            "reason": reason,
+            "message": message,
+        }
+        return dict(self._ad_status)
+
     def _filter_ad_playlist(self, text):
         """Inspect short blocks, but preserve them until media boundaries are verified.
 
@@ -1682,6 +1824,159 @@ document.getElementById('storage').ontoggle=function(){if(!this.open)return;var 
             raise ValueError("本机代理不可用")
         return base + ("&" if "?" in base else "?") + "siteKey=" + quote("观影_py") + "&gy=m3u8&id=" + token
 
+    def _media_url(self, token):
+        base = self.getProxyUrl(local=True)
+        if not base or not base.startswith("http"):
+            raise ValueError("本机代理不可用")
+        return base + ("&" if "?" in base else "?") + "siteKey=" + quote("观影_py") + "&gy=media&id=" + token
+
+    def _register_media(self, url, referer):
+        if urlsplit(url).scheme not in ("http", "https"):
+            raise ValueError("不支持的媒体分片")
+        now = time.monotonic()
+        with self._media_lock:
+            for key in list(self._media):
+                if now - self._media[key]["created"] > self.MEDIA_CACHE_SECONDS:
+                    del self._media[key]
+            for token, entry in self._media.items():
+                if (entry["url"], entry["referer"]) == (url, referer):
+                    return token
+            while len(self._media) >= self.MEDIA_TOKEN_LIMIT:
+                del self._media[next(iter(self._media))]
+            token = base64.urlsafe_b64encode(os.urandom(18)).decode().rstrip("=") + ".ts"
+            self._media[token] = {"url": url, "referer": referer, "created": now}
+            return token
+
+    def _probe_ts(self, body):
+        """Passively inspect one returned MPEG-TS segment.
+
+        This is deliberately a probe, not a cutter: the original body is
+        returned byte-for-byte even when the probe cannot parse it. PTS values
+        are collected from PES starts so a later decoder/encoder worker can be
+        compared with the source timeline without trusting EXTINF durations.
+        """
+        packet_size = 188
+        if not isinstance(body, (bytes, bytearray)) or len(body) < packet_size:
+            return {"state": "ts_probe_unavailable", "reason": "segment_too_small"}
+        if len(body) % packet_size != 0:
+            return {"state": "ts_probe_unavailable", "reason": "unaligned_ts_length",
+                    "bytes": len(body)}
+
+        pids = {}
+        continuity_errors = 0
+        video_pts, audio_pts = [], []
+        packets = len(body) // packet_size
+
+        def pts_value(data):
+            if len(data) < 5:
+                return None
+            if (data[0] & 1) == 0 or (data[2] & 1) == 0 or (data[4] & 1) == 0:
+                return None
+            return ((data[0] >> 1 & 7) << 30) | (data[1] << 22) | ((data[2] >> 1) << 15) | (data[3] << 7) | (data[4] >> 1)
+
+        for index in range(packets):
+            start = index * packet_size
+            packet = body[start:start + packet_size]
+            if packet[0] != 0x47:
+                return {"state": "ts_probe_unavailable", "reason": "sync_lost",
+                        "packet": index, "bytes": len(body)}
+            pusi = bool(packet[1] & 0x40)
+            pid = ((packet[1] & 0x1F) << 8) | packet[2]
+            adaptation = (packet[3] >> 4) & 3
+            counter = packet[3] & 0x0F
+            if adaptation in (0,):
+                return {"state": "ts_probe_unavailable", "reason": "invalid_adaptation_control",
+                        "packet": index, "pid": pid}
+            payload_start = 4
+            if adaptation == 3:
+                length = packet[4]
+                payload_start = 5 + length
+                if payload_start > packet_size:
+                    return {"state": "ts_probe_unavailable", "reason": "invalid_adaptation_length",
+                            "packet": index, "pid": pid}
+            has_payload = adaptation in (1, 3) and payload_start < packet_size
+            previous = pids.get(pid)
+            if has_payload and previous is not None and counter != ((previous + 1) & 0x0F):
+                continuity_errors += 1
+            if has_payload:
+                pids[pid] = counter
+            if not (pusi and has_payload):
+                continue
+            payload = packet[payload_start:]
+            if len(payload) < 14 or payload[:3] != b"\x00\x00\x01":
+                continue
+            stream_id = payload[3]
+            header_length = payload[8] if len(payload) > 8 else 0
+            if len(payload) < 9 + header_length:
+                continue
+            flags = (payload[7] >> 6) & 3
+            if flags not in (2, 3) or header_length < 5:
+                continue
+            value = pts_value(payload[9:14])
+            if value is None:
+                continue
+            if 0xE0 <= stream_id <= 0xEF:
+                if len(video_pts) < self.MEDIA_PROBE_MAX_PTS:
+                    video_pts.append(value)
+            elif 0xC0 <= stream_id <= 0xDF:
+                if len(audio_pts) < self.MEDIA_PROBE_MAX_PTS:
+                    audio_pts.append(value)
+
+        return {"state": "ts_probe_ok" if continuity_errors == 0 else "ts_probe_continuity_warning",
+                "bytes": len(body), "packets": packets, "pids": len(pids),
+                "continuity_errors": continuity_errors,
+                "video_pts90k": video_pts, "audio_pts90k": audio_pts,
+                "video_pts_count": len(video_pts), "audio_pts_count": len(audio_pts)}
+
+    def _serve_media(self, token):
+        if not self._media_fetch_slots.acquire(timeout=2):
+            return [503, "text/plain; charset=utf-8", "busy"]
+        try:
+            return self._serve_media_limited(token)
+        finally:
+            self._media_fetch_slots.release()
+
+    def _serve_media_limited(self, token):
+        with self._media_lock:
+            entry = self._media.get(token)
+            if entry is None:
+                return [404, "text/plain; charset=utf-8", "媒体分片已失效"]
+            url, referer = entry["url"], entry["referer"]
+        try:
+            with requests.Session() as media:
+                with media.get(url, headers={"User-Agent": self.ua, "Referer": referer},
+                               timeout=(4, 12), verify=False, stream=True) as response:
+                    response.raise_for_status()
+                    body_buffer, size = bytearray(), 0
+                    deadline = time.monotonic() + 15
+                    for chunk in response.iter_content(32768):
+                        if time.monotonic() > deadline:
+                            raise TimeoutError("媒体分片读取超时")
+                        size += len(chunk)
+                        if size > self.MEDIA_MAX_BYTES:
+                            raise ValueError("媒体分片过大")
+                        body_buffer.extend(chunk)
+                    body = bytes(body_buffer)
+                    del body_buffer
+            if not body:
+                raise ValueError("媒体分片为空")
+            probe = self._probe_ts(body)
+            with self._media_lock:
+                if token in self._media:
+                    self._media[token]["last_bytes"] = len(body)
+                    self._media[token]["last_ok"] = True
+                    self._media[token]["ts_probe"] = probe
+            self._ad_status = dict(self._ad_status,
+                                    state="media_probe_passthrough",
+                                    ad_removal=False,
+                                    media_bytes=len(body), media_token=token,
+                                    ts_probe=probe)
+            return [200, "video/mp2t", body]
+        except Exception as exc:
+            self._ad_status = dict(self._ad_status,
+                                    state="media_proxy_error", error=type(exc).__name__)
+            return [502, "text/plain; charset=utf-8", "媒体分片读取失败"]
+
     def _register_manifest(self, url, referer, depth=0):
         if depth > 4 or urlsplit(url).scheme not in ("http", "https"):
             raise ValueError("不支持的播放清单")
@@ -1717,12 +2012,80 @@ document.getElementById('storage').ontoggle=function(){if(!this.open)return;var 
                     raise ValueError("非播放清单")
                 return text, response.url
 
+    def _report_manifest_diagnostic(self, token, final_url, text, status):
+        """Synchronously post one bounded, redacted manifest fingerprint.
+
+        Do not fire-and-forget here: Android may tear down the spider after the
+        response, hiding connection errors. This request is only on manifest
+        fetches, has a short timeout, and never carries the upstream URL/query.
+        """
+        endpoint = getattr(self, "_diagnostic_url", "")
+        if not endpoint or not endpoint.startswith("http://"):
+            self._diagnostic_status = {"state": "not_configured", "attempts":
+                                       int(getattr(self, "_diagnostic_status", {}).get("attempts", 0))}
+            return
+        previous = getattr(self, "_diagnostic_status", {})
+        attempts = int(previous.get("attempts", 0)) + 1
+        try:
+            lines = [line.strip() for line in text.splitlines() if line.strip()]
+            groups, current = [], []
+            for line in lines:
+                if line == "#EXT-X-DISCONTINUITY":
+                    groups.append(current)
+                    current = []
+                current.append(line)
+            groups.append(current)
+            durations = []
+            for group in groups:
+                values = []
+                for line in group:
+                    if line.startswith("#EXTINF:"):
+                        try:
+                            values.append(round(float(line.split(":", 1)[1].split(",", 1)[0]), 3))
+                        except (ValueError, OverflowError):
+                            values.append(None)
+                if values:
+                    durations.append(values)
+            parts = urlsplit(final_url)
+            record = {
+                "label": getattr(self, "_diagnostic_label", ""),
+                "kind": "master" if "#EXT-X-STREAM-INF:" in text else "media",
+                "host": parts.hostname or "",
+                "path_hash": __import__("hashlib").sha256(parts.path.encode("utf-8", "ignore")).hexdigest()[:16],
+                "query_redacted": bool(parts.query),
+                "playlist_bytes": len(text.encode("utf-8", "ignore")),
+                "segment_groups": durations[:64],
+                "segment_count": sum(len(x) for x in durations),
+                "discontinuities": max(0, len(durations) - 1),
+                "has_endlist": "#EXT-X-ENDLIST" in lines,
+                "filter_state": status.get("state", ""),
+                "filter_reason": status.get("reason", ""),
+                "filter_mode": status.get("mode", getattr(self, "_ad_mode", "")),
+                "filter_path": status.get("filter_path", "website"),
+                "removed_segments": int(status.get("removed_segments", 0) or 0),
+                "removed_seconds": round(float(status.get("removed_seconds", 0) or 0), 3),
+                "candidate_ranges": status.get("candidate_ranges", [])[:16],
+                "captured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            }
+            payload = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+            response = requests.post(endpoint, data=payload.encode("utf-8"),
+                                     headers={"Content-Type": "application/json"}, timeout=(2, 3))
+            response.raise_for_status()
+            self._diagnostic_status = {"state": "posted", "attempts": attempts,
+                                       "last_http_status": int(response.status_code),
+                                       "last_kind": record["kind"],
+                                       "last_segment_count": record["segment_count"]}
+        except Exception as exc:
+            self._diagnostic_status = {"state": "post_failed", "attempts": attempts,
+                                       "error": type(exc).__name__}
+
     def _render_manifest(self, token):
         with self._manifest_lock:
             entry = self._manifests.get(token)
             if entry is None:
                 raise ValueError("播放清单已失效，请重新打开剧集")
-            if entry.get("body") is not None:
+            filter_key = (self._ad_enabled, getattr(self, "_ad_mode", "website"))
+            if entry.get("body") is not None and entry.get("filter_key") == filter_key:
                 self._ad_status = dict(entry.get("status", {}))
                 return entry["body"]
         text, final_url = self._download_manifest(entry["url"], entry["referer"])
@@ -1735,21 +2098,33 @@ document.getElementById('storage').ontoggle=function(){if(!this.open)return;var 
                 return text
         else:
             text, status = self._filter_ad_playlist(text)
+        self._report_manifest_diagnostic(token, final_url, text, status)
         def resource(uri, child=False):
             absolute = urljoin(final_url, uri)
-            if child and urlsplit(absolute).scheme in ("http", "https"):
+            if urlsplit(absolute).scheme not in ("http", "https"):
+                return absolute
+            if child:
                 child_token = self._register_manifest(absolute, entry["referer"], entry["depth"] + 1)
                 return self._manifest_url(child_token)
-            return absolute
+            # Proxy media URIs even in diagnostic mode so the upstream
+            # Referer/User-Agent headers are preserved. The bounded token cache
+            # accommodates complete VOD manifests (up to MEDIA_TOKEN_LIMIT).
+            # This preserves the exact
+            # bytes and makes the real TS/PTS stream available to validation.
+            media_token = self._register_media(absolute, entry["referer"])
+            return self._media_url(media_token)
         result = []
         for line in text.splitlines():
             stripped = line.strip()
             if stripped and not stripped.startswith("#"):
                 line = resource(stripped, master)
             elif stripped.startswith("#"):
-                child = master and stripped.startswith(("#EXT-X-MEDIA:", "#EXT-X-I-FRAME-STREAM-INF:"))
+                child = master and stripped.startswith(("#EXT-X-MEDIA:", "#EXT-X-I-FRAME-STREAM-INF:",
+                                                        "#EXT-X-I-FRAMES-ONLY:"))
+                proxy_uri = not stripped.startswith(("#EXT-X-KEY:", "#EXT-X-MAP:"))
                 line = re.sub(r'(?<![A-Z0-9-])URI="([^"]+)"',
-                              lambda match: 'URI="' + resource(match.group(1), child) + '"', line)
+                              lambda match: 'URI="' + (resource(match.group(1), child) if proxy_uri
+                                                       else urljoin(final_url, match.group(1))) + '"', line)
             result.append(line)
         body = "\n".join(result) + "\n"
         with self._manifest_lock:
@@ -1758,6 +2133,7 @@ document.getElementById('storage').ontoggle=function(){if(!this.open)return;var 
             if master or "#EXT-X-ENDLIST" in text:
                 entry["body"] = body
                 entry["status"] = dict(status)
+                entry["filter_key"] = filter_key
             if sum(sys.getsizeof(item["body"]) for item in self._manifests.values() if "body" in item) > self.MANIFEST_CACHE_BYTES:
                 for item in self._manifests.values():
                     if item is not entry:
@@ -1774,13 +2150,17 @@ document.getElementById('storage').ontoggle=function(){if(!this.open)return;var 
             return [502, "text/plain; charset=utf-8", "播放清单读取失败，请重新打开剧集或关闭广告过滤后重试"]
 
     def _prepare_ad_playback(self, url, referer):
-        if not self._ad_enabled:
+        # Diagnostics need the manifest proxy even when ad filtering is off.
+        # Filtering remains disabled; proxying only observes and rewrites
+        # resource URLs so the player can fetch the original media unchanged.
+        if not self._ad_enabled and not self._diagnostic_url:
             self._ad_status = {"state": "disabled"}
             return url
         token = None
         try:
             token = self._register_manifest(url, referer)
             proxy_url = self._manifest_url(token)
+            selected_proxy_url = proxy_url
             body = self._render_manifest(token)
             # Most Xigua entries have one variant. Inspect it now so a network
             # failure can still fall back to the complete original master.
@@ -1791,11 +2171,15 @@ document.getElementById('storage').ontoggle=function(){if(!this.open)return;var 
                         len(children) != 1 or "#EXT-X-MEDIA:" in body or
                         "#EXT-X-I-FRAME-STREAM-INF:" in body):
                     break
+                selected_proxy_url = children[0]
                 child = parse_qs(urlsplit(children[0]).query).get("id", [""])[0]
                 body = self._render_manifest(child)
-            if self._ad_status.get("state") in ("unchanged", "unsupported_kept", "malformed_kept"):
+            if self._ad_status.get("state") in ("unchanged", "unsupported_kept", "malformed_kept", "unverified_kept"):
                 return url
-            return proxy_url
+            # A single selected media playlist avoids an extra master-playlist
+            # redirect in older IJK builds and prevents the first-start retry
+            # observed on the TV. Multi-variant masters still use proxy_url.
+            return selected_proxy_url if selected_proxy_url != proxy_url else proxy_url
         except Exception as exc:
             # Initial inspection failure must not take away a working stream.
             self._ad_status = {"state": "original_fallback", "error": type(exc).__name__}
