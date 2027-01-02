@@ -14,7 +14,7 @@ def _diag(message):
         pass
 
 
-_diag("module begin build=hosts-3-diag")
+_diag("module begin build=hosts-4-home")
 import requests
 
 from lxml import etree
@@ -319,7 +319,11 @@ class Spider(BaseSpider):
 
     def homeVideoContent(self):
         _diag("home videos begin")
-        result = self.categoryContent("1", "1", False, {})
+        try:
+            result = self._page_result(self._browse_cards('/'), 1)
+        except RuntimeError as exc:
+            result = self._page_result([], 1)
+            result['msg'] = str(exc)
         _diag("home videos done items=%s" % len(result.get("list", [])))
         return result
 
