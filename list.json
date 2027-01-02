@@ -8,6 +8,23 @@
             "api": "./脚本/豆瓣.py"
         },
         {
+            "key": "shaohuo_ok25",
+            "name": "烧火影视",
+            "type": 3,
+            "api": "./脚本/烧火电影.py",
+            "searchable": 1,
+            "quickSearch": 1,
+            "filterable": 0,
+            "ext": {
+                "hosts": [
+                    "https://shdy5.us",
+                    "https://shdy3.com",
+                    "https://shdy2.com"
+                ],
+                "quality": 720
+            }
+        },
+        {
             "key": "观影_py",
             "name": "🎬观影┃西瓜",
             "type": 3,
